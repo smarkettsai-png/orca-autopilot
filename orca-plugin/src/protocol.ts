@@ -130,6 +130,7 @@ export type BoardSnapshot = {
   defaultAgent: string | null
   allowedAgents: string[]
   installedAgents: InstalledAgent[]
+  piModels?: string[] | null
   preferredAgent: string
   syncedAt: string
   error: string | null

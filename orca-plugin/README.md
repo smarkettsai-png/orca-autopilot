@@ -13,7 +13,7 @@
     - `/bug [描述]`、`/feature [描述]`、`/polish [描述]`：切换需求类型或直接带描述提单；
     - `/handoff [描述]`、`/direct [描述]`、`/local [描述]`：切换「Skill 规范提单」「快速直提」或「本地直改（直接在当前分支新开单会话开发并自动对齐远端，期间暂缓后台自动合并防分叉）」；
     - `/lite [on|off]`：切换后台单会话轻量模式省 Token（跳过独立 Reviewer 与账本仪式，自动配合 `direct` 模式）；
-    - `/agent` 設定工作樹預設執行 Agent 與允許的 `agent:<id>` 標籤覆寫。選取 Agent 後按 `M` 編輯啟動模型，按 `E` 切換 Effort，按 `Ctrl+S` 儲存。Pi 模型格式為 `provider/id`。
+    - `/agent` 設定工作樹預設執行 Agent 與允許的 `agent:<id>` 標籤覆寫。按 `M` 從 Pi 設定選擇 `provider/id` 模型。找不到有效的 Pi 設定或選取其他 Agent 時可直接輸入。按 `E` 切換 Effort，按 `Ctrl+S` 儲存。
     - `/title [新名称]`：自定义当前终端标签名称（启动时会自动设为 `Autopilot`，留空恢复默认，也可通过 `orca-autopilot --title "名称"` 指定）；
     - `/refresh`、`/issues`、`/prs`、`/autopilot`、`/stop`、`/paste`、`/clear`、`/quit`：刷新、切视图、开启/暂停自动处理循环（也可直接点击顶部状态徽标切换）、贴图、清空与退出。
 - **极简 Orca 状态栏插件（可选）**：仅保留后台状态栏待处理徽标（`Autopilot · N 待处理`）、桌面通知与快捷键（`Ctrl+Shift+I`），点击状态栏或按快捷键会在当前工作区打开运行纯终端 TUI 的终端标签页。

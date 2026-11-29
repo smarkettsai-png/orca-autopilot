@@ -400,6 +400,7 @@ export class IssueBoardTui {
       ])),
       agentLaunch: Object.assign(Object.create(null), agentLaunch),
       modelInput: null,
+      modelPicker: null,
       cursor: 0,
       saving: false
     }
@@ -673,7 +674,7 @@ export class IssueBoardTui {
         return
       case 'settings-click-agent': {
         const modal = this.state.modal
-        if (modal.type !== 'settings' || modal.saving || modal.modelInput) return
+        if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
         const idx = Number(payload)
         const id = modal.agentIds[idx]
         if (!id) return
@@ -892,21 +893,32 @@ export class IssueBoardTui {
     const modal = this.state.modal
     if (modal.type === 'none') return
 
-    if (modal.type === 'settings' && modal.modelInput) {
-      const input = modal.modelInput
-      if (ev.type === 'text' || ev.type === 'paste') {
-        input.text += Array.from(ev.text).filter((ch) => ch >= ' ' && ch.charCodeAt(0) !== 127).join('')
-      } else if (ev.type === 'key' && ev.key === 'backspace') {
-        input.text = Array.from(input.text).slice(0, -1).join('')
-      } else if (ev.type === 'key' && ev.ctrl && ev.key === 'u') {
-        input.text = ''
-      } else if (ev.type === 'key' && ev.key === 'enter') {
-        const model = input.text.trim()
-        if (model) modal.agentLaunch[input.agent] = { ...modal.agentLaunch[input.agent], model }
-        else delete modal.agentLaunch[input.agent]
+    if (modal.type === 'settings' && (modal.modelInput || modal.modelPicker)) {
+      const { modelInput, modelPicker } = modal
+      if (ev.type === 'key' && ev.key === 'enter') {
+        const agent = modelInput?.agent ?? 'pi'
+        const model = modelPicker ? modelPicker.models[modelPicker.cursor] : modelInput?.text.trim()
+        if (model) modal.agentLaunch[agent] = { ...modal.agentLaunch[agent], model }
+        else delete modal.agentLaunch[agent]
         modal.modelInput = null
+        modal.modelPicker = null
       } else if (ev.type === 'key' && ev.key === 'escape') {
         modal.modelInput = null
+        modal.modelPicker = null
+      } else if (modelPicker) {
+        if (ev.type === 'key' && ev.key === 'up') {
+          modelPicker.cursor = Math.max(0, modelPicker.cursor - 1)
+        } else if (ev.type === 'key' && ev.key === 'down') {
+          modelPicker.cursor = Math.min(modelPicker.models.length - 1, modelPicker.cursor + 1)
+        }
+      } else if (modelInput) {
+        if (ev.type === 'text' || ev.type === 'paste') {
+          modelInput.text += Array.from(ev.text).filter((ch) => ch >= ' ' && ch.charCodeAt(0) !== 127).join('')
+        } else if (ev.type === 'key' && ev.key === 'backspace') {
+          modelInput.text = Array.from(modelInput.text).slice(0, -1).join('')
+        } else if (ev.type === 'key' && ev.ctrl && ev.key === 'u') {
+          modelInput.text = ''
+        }
       }
       this.render()
       return
@@ -941,7 +953,14 @@ export class IssueBoardTui {
         const key = ev.text.toLowerCase()
         const launch = modal.agentLaunch[id]
         if (key === 'm') {
-          modal.modelInput = { agent: id, text: launch?.model ?? '' }
+          const piModels = this.state.snapshot?.piModels
+          const currentModel = launch?.model ?? ''
+          if (id === 'pi' && piModels) {
+            const models = [...new Set(['', ...piModels, currentModel])]
+            modal.modelPicker = { models, cursor: models.indexOf(currentModel) }
+          } else {
+            modal.modelInput = { agent: id, text: currentModel }
+          }
         } else if (key === 'e') {
           if (!launch?.model) {
             this.showError('请先设置模型，再选择 Effort')
@@ -1214,7 +1233,7 @@ export class IssueBoardTui {
 
   private async handleSettingsSave() {
     const modal = this.state.modal
-    if (modal.type !== 'settings' || modal.saving || modal.modelInput) return
+    if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
     const repoPath = this.state.snapshot?.repoPath || this.targetPath
     modal.saving = true
     this.render()

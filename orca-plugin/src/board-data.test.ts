@@ -22,6 +22,7 @@ import {
   mergeBoardItems,
   normalizePullRequests,
   parseGithubRepoFromRemote,
+  readPiModels,
   resolvePreferredAgent,
   saveAttachmentsLocally,
   summarizePrChecks,
@@ -363,6 +364,30 @@ test('listInstalledAgents parses Orca CLI JSON and deduplicates ids', async () =
     exitCode: 1
   }))
   assert.equal(empty.length, 0)
+})
+
+test('readPiModels preserves enabled model order and deduplicates the configured default', (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-model-settings-'))
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }))
+  const settingsPath = join(agentDir, 'settings.json')
+  const enabledModels = ['magpie/codex/gpt-6.1-terra', 'openai/gpt-5']
+  writeFileSync(settingsPath, JSON.stringify({ enabledModels, defaultProvider: 'openai', defaultModel: 'gpt-5' }))
+  assert.deepEqual(readPiModels(agentDir), enabledModels)
+  writeFileSync(settingsPath, JSON.stringify({ enabledModels, defaultProvider: 'openai', defaultModel: 'gpt-5-mini' }))
+  assert.deepEqual(readPiModels(agentDir), [...enabledModels, 'openai/gpt-5-mini'])
+})
+
+test('readPiModels returns null for missing or malformed settings', (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-model-settings-'))
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }))
+  assert.equal(readPiModels(agentDir), null)
+  const settingsPath = join(agentDir, 'settings.json')
+  for (const content of ['{', '[]', '{"enabledModels":[1]}']) {
+    writeFileSync(settingsPath, content)
+    assert.equal(readPiModels(agentDir), null)
+  }
+  writeFileSync(settingsPath, '{}')
+  assert.deepEqual(readPiModels(agentDir), [])
 })
 
 test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopilotInstallArgs preserves them', () => {

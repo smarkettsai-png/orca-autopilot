@@ -48,6 +48,7 @@ export type ModalState =
       agentIds: string[]
       agentLaunch: AgentLaunchConfig
       modelInput: { agent: string; text: string } | null
+      modelPicker: { models: string[]; cursor: number } | null
       cursor: number
       saving: boolean
     }
@@ -888,27 +889,33 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       buf.setCursor(pos.x, pos.y)
       return
     }
-    const ids = modal.agentIds
-    buf.writeText(
-      ix,
-      my + 2,
-      '↑↓ 选择 · Enter 设为默认 · Space 切换允许',
-      PALETTE.dim,
-      iw
-    )
-    buf.writeText(ix, my + 3, 'M 编辑模型 · E 切换 Effort · Ctrl+S 保存', PALETTE.dim, iw)
+    const picker = modal.modelPicker
+    const ids = picker?.models ?? modal.agentIds
+    const cursor = picker?.cursor ?? modal.cursor
+    if (picker) {
+      buf.writeText(ix, my + 2, 'Pi 模型', PALETTE.bright, iw)
+      buf.writeText(ix, my + 3, '↑↓ 选择 · Enter 确认 · Esc 返回', PALETTE.dim, iw)
+    } else {
+      buf.writeText(ix, my + 2, '↑↓ 选择 · Enter 设为默认 · Space 切换允许', PALETTE.dim, iw)
+      const modelAction = ids[cursor] === 'pi' && state.snapshot?.piModels ? '选择' : '编辑'
+      buf.writeText(ix, my + 3, `M ${modelAction}模型 · E 切换 Effort · Ctrl+S 保存`, PALETTE.dim, iw)
+    }
     const listH = Math.max(0, mh - 7)
-    const first = Math.max(0, modal.cursor - listH + 1)
+    const first = Math.max(0, cursor - listH + 1)
     for (let i = first; i < Math.min(ids.length, first + listH); i += 1) {
       const id = ids[i]
       const rowY = my + 4 + i - first
-      const isCur = i === modal.cursor
-      const isDef = id === modal.defaultAgent
-      const isAllowed = modal.allowedAgents.includes(id)
+      const isCur = i === cursor
       const st = isCur ? PALETTE.bright : PALETTE.text
       const prefix = isCur ? '❯ ' : '  '
       let cx = ix
       cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim)
+      if (picker) {
+        buf.writeText(cx, rowY, id || '預設 / default', st, iw - (cx - ix))
+        continue
+      }
+      const isDef = id === modal.defaultAgent
+      const isAllowed = modal.allowedAgents.includes(id)
       const launch = modal.agentLaunch[id]
       const status = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]`
       const effort = launch?.effort ?? '默认'
@@ -917,6 +924,7 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       buf.writeText(cx, rowY, line, st, iw - (cx - ix))
       buf.addHitBox(ix, rowY, iw, 1, 'settings-click-agent', i)
     }
+    if (picker) return
     const footerY = my + mh - 2
     let fx = ix
     fx +=
