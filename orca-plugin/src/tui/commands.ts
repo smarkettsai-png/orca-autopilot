@@ -14,7 +14,6 @@ export type SlashCommandId =
   | 'prs'
   | 'autopilot'
   | 'stop'
-  | 'paste'
   | 'title'
   | 'clear'
   | 'quit'
@@ -127,13 +126,6 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
     aliases: ['pause', 'off'],
     label: '暂停自动处理',
     description: '暂停当前项目的自动处理循环（保留状态，可随时重开）'
-  },
-  {
-    id: 'paste',
-    name: '/paste',
-    aliases: ['img', 'image'],
-    label: '粘贴附件',
-    description: '从 macOS 剪贴板粘贴图片或文件作为附件 (^V)'
   },
   {
     id: 'title',

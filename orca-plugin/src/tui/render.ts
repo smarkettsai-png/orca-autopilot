@@ -951,7 +951,6 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
         PALETTE.accentBg,
         'reply-submit'
       ) + 2
-    fx += buf.drawLinkButton(fx, footerY, '[贴图 ^V]', PALETTE.muted, 'reply-paste-image') + 2
     buf.drawLinkButton(fx, footerY, '[取消]', PALETTE.muted, 'close-modal')
     return
   }

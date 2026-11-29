@@ -191,38 +191,36 @@ export type UpdateAgentConfigResult = {
   message: string
 }
 
-declare module 'orca/host' {
-  interface PluginRequests {
-    'board.snapshot': {
-      input: { repoPath?: string; repository?: string; workspaceId?: string } | undefined
-      output: BoardSnapshot
-    }
-    'board.createIssue': {
-      input: CreateIssueInput
-      output: CreateIssueResult
-    }
-    'board.replyAgent': {
-      input: ReplyAgentInput
-      output: { ok: true; savedAttachments: SavedAttachment[] }
-    }
-    'board.issueAction': {
-      input: IssueActionInput
-      output: { ok: true }
-    }
-    'board.enableAutopilot': {
-      input: EnableAutopilotInput
-      output: { ok: true; message: string }
-    }
-    'board.updateAgentConfig': {
-      input: UpdateAgentConfigInput
-      output: UpdateAgentConfigResult
-    }
+export interface PluginRequests {
+  'board.snapshot': {
+    input: { repoPath?: string; repository?: string; workspaceId?: string } | undefined
+    output: BoardSnapshot
   }
+  'board.createIssue': {
+    input: CreateIssueInput
+    output: CreateIssueResult
+  }
+  'board.replyAgent': {
+    input: ReplyAgentInput
+    output: { ok: true; savedAttachments: SavedAttachment[] }
+  }
+  'board.issueAction': {
+    input: IssueActionInput
+    output: { ok: true }
+  }
+  'board.enableAutopilot': {
+    input: EnableAutopilotInput
+    output: { ok: true; message: string }
+  }
+  'board.updateAgentConfig': {
+    input: UpdateAgentConfigInput
+    output: UpdateAgentConfigResult
+  }
+}
 
-  interface PluginPanelEvents {
-    'board.updated': {
-      repoPath: string | null
-      needsYouCount: number
-    }
+export interface PluginPanelEvents {
+  'board.updated': {
+    repoPath: string | null
+    needsYouCount: number
   }
 }

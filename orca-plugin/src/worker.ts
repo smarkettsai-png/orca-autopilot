@@ -1,7 +1,7 @@
-import { basename, join, resolve } from 'node:path'
-import type { OrcaWorkerApi } from 'orca/worker'
+import { basename, dirname, join, posix, win32 } from 'node:path'
 import {
   buildSystemHealthAlerts,
+  defaultRunner,
   extractTerminalQuestion,
   fetchGithubIssuesWithStatus,
   findAutopilotConfigForRepo,
@@ -17,51 +17,103 @@ import {
   resolvePluginRootDir,
   syncBundledSkillsAndCli
 } from './board-data'
+import type { CommandRunner } from './board-data'
+import { localBoardCommand, parseWorkspaceHost, remoteBoardCommand, SAFE_GIT_FLAGS, samePath } from './platform'
+import type { HostPlatform, WorkspaceRef } from './platform'
 import type { NeedsYouItem } from './protocol'
+import { TrustedWorkspaces } from './trust'
+
+interface WorkspaceRow {
+  id: string
+  path: string
+  hostId?: string | null
+  projectId?: string | null
+  name?: string
+}
+
+interface AgentRow {
+  terminalId?: string | null
+  state?: string
+  task?: { title?: string }
+  title?: string
+  stateStartedAt?: number
+  agent?: string
+}
+
+export interface WorkerHostMethods {
+  'workspace.readContext': () => Promise<{ workspaceId?: string | null } | null>
+  'workspace.list': (params: { includeStatus: boolean }) => Promise<{ workspaces?: WorkspaceRow[] }>
+  'agents.list': (params: { workspaceId: string }) => Promise<{ agents?: AgentRow[] }>
+  'terminal.read': (params: { terminalId: string; maxLines: number }) => Promise<{ lines?: string[] }>
+  'terminal.create': (params: { workspaceId: string; title: string; command: string }) => Promise<{ terminalId: string }>
+  'terminal.focus': (params: { terminalId: string }) => Promise<{ focused: boolean }>
+  'statusBar.update': (params: { id: string; text: string; tone: 'warning' | 'neutral'; tooltip: string }) => Promise<unknown>
+  'notifications.show': (params: { title: string; body: string }) => Promise<unknown>
+}
+
+export interface WorkerApi {
+  host: {
+    call<M extends keyof WorkerHostMethods>(method: M, ...args: Parameters<WorkerHostMethods[M]>): ReturnType<WorkerHostMethods[M]>
+  }
+  commands: { register(command: 'open-autopilot', handler: () => Promise<string>): void }
+  events: { on(event: 'agent.status.changed' | 'workspace.changed', handler: () => Promise<void>): void }
+  log(message: string): void
+}
 
 const POLL_INTERVAL_MS = 15_000
 
-function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`
+interface WorkerOptions {
+  runner?: CommandRunner
+  pluginRoot?: string
+  stateRoot?: string
+  platform?: HostPlatform
 }
 
-export default function activate(orca: OrcaWorkerApi) {
-  const pluginRoot = resolvePluginRootDir()
+export default function activate(
+  orca: WorkerApi,
+  { runner = defaultRunner, pluginRoot = resolvePluginRootDir(), stateRoot, platform }: WorkerOptions = {}
+) {
   const tuiScriptPath = join(pluginRoot, 'src', 'tui', 'app.ts')
+  const paths = (platform ?? process.platform) === 'win32' ? win32 : posix
+  const pathStyle = paths === win32 ? 'windows' : 'posix'
+  const backgroundRunner: CommandRunner = (cmd, args, options) =>
+    runner(cmd, cmd === 'git' ? [...SAFE_GIT_FLAGS, ...args] : args, options)
   try {
-    syncBundledSkillsAndCli(resolve(pluginRoot, '..'))
+    syncBundledSkillsAndCli(dirname(pluginRoot))
   } catch (err) {
-    orca.log(`bundled skills/cli sync skipped: ${String(err)}`)
+    orca.log('bundled skills/cli sync skipped: ' + String(err))
   }
   const notifiedIds = new Set<string>()
   const activeBoardTerminals = new Map<string, string>()
-  let pollTimer: ReturnType<typeof setInterval> | null = null
+  const trusted = new TrustedWorkspaces()
+  let pending: Promise<unknown> = Promise.resolve()
+
+  // Serialize workspace snapshots with explicit opens so an older snapshot cannot restore trust.
+  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pending.then(operation)
+    pending = result.catch(() => {})
+    return result
+  }
 
   async function resolveActiveWorkspace() {
-    let workspaceId: string | undefined
-    let repoPath: string | null = null
-    let projectId: string | null = null
-
     try {
       const ctx = await orca.host.call('workspace.readContext')
-      if (ctx?.workspaceId) workspaceId = ctx.workspaceId
-    } catch {
-      // ignore
-    }
-
-    try {
-      const wsList = await orca.host.call('workspace.list', { includeStatus: true })
-      const workspaces = wsList.workspaces || []
-      const match =
-        (workspaceId ? workspaces.find((w) => w.id === workspaceId) : null) || workspaces[0]
-      if (match) {
-        workspaceId = match.id
-        projectId = match.projectId ?? null
-        repoPath = resolve(match.path)
+      const { workspaces = [] } = await orca.host.call('workspace.list', { includeStatus: true })
+      const registered = workspaces.map((row) => {
+        const ref: WorkspaceRef = { workspaceId: row.id, path: row.path, host: parseWorkspaceHost(row.hostId) }
+        return { ref, projectId: row.projectId, name: row.name }
+      })
+      trusted.sync(registered.map(({ ref }) => ref))
+      const registeredKeys = new Set(registered.map(({ ref }) => JSON.stringify(ref)))
+      for (const key of activeBoardTerminals.keys()) {
+        if (!registeredKeys.has(key)) activeBoardTerminals.delete(key)
       }
-      return { workspaceId, repoPath, projectId, workspaces }
-    } catch {
-      return { workspaceId, repoPath, projectId, workspaces: [] }
+      const active = registered.find(({ ref }) => ref.workspaceId === ctx?.workspaceId)
+      return { active, registered }
+    } catch (err) {
+      trusted.sync([])
+      activeBoardTerminals.clear()
+      throw err
     }
   }
 
@@ -69,23 +121,23 @@ export default function activate(orca: OrcaWorkerApi) {
     projectName: string
     needsYou: NeedsYouItem[]
   } | null> {
-    const { repoPath, projectId, workspaces } = await resolveActiveWorkspace()
-    if (!repoPath) return null
+    const { active, registered } = await resolveActiveWorkspace()
+    if (!active || !trusted.isTrusted(active.ref)) return null
 
-    const gitInfo = await resolveGitRepository(repoPath)
+    const gitInfo = await resolveGitRepository(active.ref.path, backgroundRunner)
     const rootPath = gitInfo.rootPath
-    const autopilot = findAutopilotConfigForRepo(rootPath, gitInfo.repository)
+    const autopilot = findAutopilotConfigForRepo(rootPath, gitInfo.repository, stateRoot)
 
-    const related = workspaces.filter((w) => {
-      if (projectId && w.projectId === projectId) return true
-      if (resolve(w.path) === rootPath) return true
-      return false
-    })
+    const related = registered.filter(({ ref, projectId }) =>
+      ref.host.kind === 'local' && (
+        (Boolean(active.projectId) && projectId === active.projectId) || samePath(ref.path, rootPath, pathStyle)
+      )
+    )
 
     const [ledgerRows, ghResult, branchSync] = await Promise.all([
-      autopilot ? readLedgerIssues(autopilot.dbPath) : Promise.resolve([]),
-      fetchGithubIssuesWithStatus(rootPath),
-      inspectLocalBranchSync(rootPath)
+      autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
+      fetchGithubIssuesWithStatus(rootPath, runner),
+      inspectLocalBranchSync(rootPath, backgroundRunner)
     ])
     const githubIssues = ghResult.issues
     const activeRepairRows = ledgerRows.filter(
@@ -94,10 +146,10 @@ export default function activate(orca: OrcaWorkerApi) {
     const localLock = readLocalDevLock(rootPath)
 
     const agentQuestions: NeedsYouItem[] = []
-    for (const ws of related) {
-      const isPrimaryRepoWs = resolve(ws.path) === rootPath
+    for (const { ref, name } of related) {
+      const isPrimaryRepoWs = samePath(ref.path, rootPath, pathStyle)
       try {
-        const res = await orca.host.call('agents.list', { workspaceId: ws.id })
+        const res = await orca.host.call('agents.list', { workspaceId: ref.workspaceId })
         for (const agent of res.agents || []) {
           if (!agent.terminalId) continue
           const agentState = String(agent.state || '')
@@ -110,8 +162,8 @@ export default function activate(orca: OrcaWorkerApi) {
           const matchedRepairRow = isDoneOrIdle
             ? activeRepairRows.find(
                 (r) =>
-                  (r.orca_worktree_id && r.orca_worktree_id === ws.id) ||
-                  (r.worktree_path && resolve(r.worktree_path) === resolve(ws.path)) ||
+                  (r.orca_worktree_id && r.orca_worktree_id === ref.workspaceId) ||
+                  (r.worktree_path && samePath(r.worktree_path, ref.path, pathStyle)) ||
                   agentTitle.includes(`#${r.issue_number}`)
               )
             : undefined
@@ -170,10 +222,10 @@ export default function activate(orca: OrcaWorkerApi) {
               ? `#${matchedRepairRow.issue_number} ${matchedRepairRow.title}`
               : isMatchedLocalLock && localLock
                 ? localLock.title
-                : agentTitle || `${ws.name} 中的助手需要你确认`,
+                : agentTitle || `${name || basename(ref.path)} 中的助手需要你确认`,
             question: extractTerminalQuestion(output),
             terminalId: agent.terminalId,
-            workspaceId: ws.id,
+            workspaceId: ref.workspaceId,
             agentName: agent.agent || 'Agent',
             state:
               agentState === 'blocked'
@@ -232,7 +284,7 @@ export default function activate(orca: OrcaWorkerApi) {
       for (const item of summary.needsYou) {
         if (!notifiedIds.has(item.id)) {
           notifiedIds.add(item.id)
-          void orca.host.call('notifications.show', {
+          await orca.host.call('notifications.show', {
             title: `${summary.projectName} 需要你确认`,
             body: item.title
           })
@@ -244,60 +296,62 @@ export default function activate(orca: OrcaWorkerApi) {
   }
 
   async function openTerminalBoard() {
-    const { workspaceId, repoPath } = await resolveActiveWorkspace()
-    if (!workspaceId || !repoPath) {
-      void orca.host.call('notifications.show', {
-        title: '无法打开 Orca Autopilot',
-        body: '请先在 Orca 左侧选择一个项目工作区。'
-      })
-      return '未检测到当前项目工作区'
-    }
-
-    const existingTerminalId = activeBoardTerminals.get(workspaceId)
-    if (existingTerminalId) {
-      try {
-        const focused = await orca.host.call('terminal.focus', { terminalId: existingTerminalId })
-        if (focused.focused) {
-          return `已切换到 ${basename(repoPath)} 的 Orca Autopilot 终端控制台`
-        }
-      } catch {
-        activeBoardTerminals.delete(workspaceId)
-      }
-    }
-
-    const command = `if command -v bun >/dev/null 2>&1; then exec bun ${shellQuote(tuiScriptPath)} ${shellQuote(repoPath)}; else exec node ${shellQuote(tuiScriptPath)} ${shellQuote(repoPath)}; fi`
-    const created = await orca.host.call('terminal.create', {
-      workspaceId,
-      title: 'Autopilot',
-      command
-    })
-    activeBoardTerminals.set(workspaceId, created.terminalId)
     try {
-      await orca.host.call('terminal.focus', { terminalId: created.terminalId })
-    } catch {
-      // ignore focus failure on headless host
+      const { active } = await resolveActiveWorkspace()
+      if (!active?.ref.path) throw new Error('請先在 Orca 左側選擇一個專案工作區。')
+      const { ref } = active
+      if (ref.host.kind === 'unknown') throw new Error('無法辨識所選工作區的執行主機。')
+
+      const name = (ref.host.kind === 'remote' ? posix : paths).basename(ref.path)
+      const key = JSON.stringify(ref)
+      const existingTerminalId = activeBoardTerminals.get(key)
+      if (existingTerminalId) {
+        try {
+          const focused = await orca.host.call('terminal.focus', { terminalId: existingTerminalId })
+          if (focused.focused) {
+            if (ref.host.kind === 'local') trusted.trust(ref)
+            return '已切換到 ' + name + ' 的 Orca Autopilot 終端控制台'
+          }
+        } catch {
+          // A stale terminal can be replaced on the same workspace host.
+        }
+        activeBoardTerminals.delete(key)
+      }
+
+      let command: string
+      if (ref.host.kind === 'remote') {
+        command = remoteBoardCommand(ref)
+      } else {
+        command = localBoardCommand(tuiScriptPath, ref.path, platform)
+        const bun = await runner('bun', ['--version'], { timeoutMs: 3_000 })
+        if (bun.exitCode !== 0) throw new Error('需要 Bun 才能啟動看板。請從 https://bun.sh/docs/installation 安裝。')
+      }
+      const created = await orca.host.call('terminal.create', { workspaceId: ref.workspaceId, title: 'Autopilot', command })
+      activeBoardTerminals.set(key, created.terminalId)
+      if (ref.host.kind === 'local') trusted.trust(ref)
+      try {
+        await orca.host.call('terminal.focus', { terminalId: created.terminalId })
+      } catch {
+        // A headless host may create the terminal without granting focus.
+      }
+      return '已在終端開啟 ' + name + ' 的 Orca Autopilot 控制台'
+    } catch (err) {
+      const body = err instanceof Error ? err.message : String(err)
+      try {
+        await orca.host.call('notifications.show', { title: '無法開啟 Orca Autopilot', body })
+      } catch {
+        orca.log('Orca Autopilot could not open: ' + body)
+      }
+      return body
     }
-    return `已在终端打开 ${basename(repoPath)} 的 Orca Autopilot 控制台`
   }
 
-  orca.commands.register('open-autopilot', async () => {
-    return await openTerminalBoard()
-  })
+  orca.commands.register('open-autopilot', () => enqueue(openTerminalBoard))
 
-  orca.events.on('agent.status.changed', () => {
-    void refreshStatusBarAndNotify()
-  })
-
-  orca.events.on('workspace.changed', () => {
-    void refreshStatusBarAndNotify()
-  })
-
-  void refreshStatusBarAndNotify()
-  pollTimer = setInterval(() => {
-    void refreshStatusBarAndNotify()
-  }, POLL_INTERVAL_MS)
-
-  return () => {
-    if (pollTimer) clearInterval(pollTimer)
-  }
+  const refresh = () => enqueue(refreshStatusBarAndNotify)
+  orca.events.on('agent.status.changed', refresh)
+  orca.events.on('workspace.changed', refresh)
+  void refresh()
+  const pollTimer = setInterval(() => { void refresh() }, POLL_INTERVAL_MS)
+  return () => clearInterval(pollTimer)
 }

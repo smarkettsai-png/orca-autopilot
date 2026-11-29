@@ -1,0 +1,37 @@
+{
+  "id": "environment-list-fixture",
+  "ok": true,
+  "result": {
+    "environments": [
+      {
+        "id": "env-fixture",
+        "name": "fixture-server",
+        "createdAt": 0,
+        "updatedAt": 0,
+        "pairingRevision": 1,
+        "pairedDeviceId": "device-fixture",
+        "lastUsedAt": 0,
+        "runtimeId": "runtime-fixture-remote",
+        "connectionDependency": "ssh-tunnel",
+        "endpoints": [
+          {
+            "id": "endpoint-fixture",
+            "kind": "websocket",
+            "label": "fixture relay",
+            "endpoint": "ws://127.0.0.1:8000"
+          }
+        ],
+        "preferredEndpointId": "endpoint-fixture",
+        "orcadDeployment": {
+          "sshTargetId": "ssh-fixture",
+          "sshTargetGeneration": 1,
+          "localPort": 8000,
+          "remotePort": 8001
+        }
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "runtime-fixture-local"
+  }
+}

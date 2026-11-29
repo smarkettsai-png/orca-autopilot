@@ -1,0 +1,49 @@
+{
+  "id": "worktree-list-remote-fixture",
+  "ok": true,
+  "result": {
+    "worktrees": [
+      {
+        "id": "repo-remote::/srv/orca-fixture/repo",
+        "repoId": "repo-remote",
+        "path": "/srv/orca-fixture/repo",
+        "hostId": "runtime:env-fixture",
+        "projectId": "project-repo-remote",
+        "projectHostSetupId": "setup-repo-remote",
+        "displayName": "repo",
+        "branch": "refs/heads/main",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "isBare": false,
+        "isMainWorktree": true,
+        "_unproven": true
+      },
+      {
+        "id": "repo-remote::/srv/orca-fixture/repo::feature",
+        "repoId": "repo-remote",
+        "path": "/srv/orca-fixture/repo::feature",
+        "hostId": "runtime:env-fixture",
+        "projectId": "project-repo-remote",
+        "projectHostSetupId": "setup-repo-remote",
+        "displayName": "repo",
+        "branch": "refs/heads/main",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "isBare": false,
+        "isMainWorktree": false,
+        "_unproven": true
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "runtime:env-fixture"
+      ],
+      "omittedHostIds": [],
+      "omittedHostSelectors": []
+    },
+    "totalCount": 2,
+    "truncated": false
+  },
+  "_meta": {
+    "runtimeId": "runtime-fixture-remote"
+  },
+  "_unproven": true
+}

@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
+import hashlib
+import io
 import json
 import os
 import re
@@ -13,13 +14,23 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+
+if sys.platform == "win32":  # Windows has no fcntl; lock one byte with msvcrt instead.
+    import msvcrt
+    import time
+else:
+    import fcntl
 
 
 SCHEMA_VERSION = 1
 PACKAGE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+PUBLICATION_GATE = "AWAIT_PUBLICATION_APPROVAL"
+APPROVAL_STATES = {"scope": "AWAIT_SCOPE_APPROVAL", "publication": PUBLICATION_GATE}
 STATES = {
     "INGEST",
     "TRIAGE",
@@ -40,17 +51,39 @@ STATES = {
 }
 TRANSITIONS = {
     "INGEST": {"TRIAGE", "BLOCKED", "UNSAFE", "FAILED", "CANCELLED"},
-    "TRIAGE": {"AWAIT_SCOPE_APPROVAL", "BLOCKED", "NEEDS_HUMAN", "UNSAFE", "FAILED", "CANCELLED"},
+    "TRIAGE": {
+        "AWAIT_SCOPE_APPROVAL",
+        "BLOCKED",
+        "NEEDS_HUMAN",
+        "UNSAFE",
+        "FAILED",
+        "CANCELLED",
+    },
     "AWAIT_SCOPE_APPROVAL": {"PREPARE", "NEEDS_HUMAN", "CANCELLED"},
-    "PREPARE": {"IMPLEMENT", "BLOCKED", "NEEDS_REPLAN", "UNSAFE", "FAILED", "CANCELLED"},
+    "PREPARE": {
+        "IMPLEMENT",
+        "BLOCKED",
+        "NEEDS_REPLAN",
+        "UNSAFE",
+        "FAILED",
+        "CANCELLED",
+    },
     "IMPLEMENT": {"VERIFY", "BLOCKED", "NEEDS_REPLAN", "UNSAFE", "FAILED", "CANCELLED"},
     "VERIFY": {"REVIEW", "IMPLEMENT", "BLOCKED", "NEEDS_REPLAN", "FAILED", "CANCELLED"},
-    "REVIEW": {"AWAIT_PUBLICATION_APPROVAL", "IMPLEMENT", "BLOCKED", "NEEDS_REPLAN", "UNSAFE", "FAILED", "CANCELLED"},
-    "AWAIT_PUBLICATION_APPROVAL": {"PUSH_AND_DRAFT_PR", "NEEDS_HUMAN", "CANCELLED"},
+    "REVIEW": {
+        PUBLICATION_GATE,
+        "IMPLEMENT",
+        "BLOCKED",
+        "NEEDS_REPLAN",
+        "UNSAFE",
+        "FAILED",
+        "CANCELLED",
+    },
+    PUBLICATION_GATE: {"PUSH_AND_DRAFT_PR", "NEEDS_HUMAN", "CANCELLED"},
     "PUSH_AND_DRAFT_PR": {"COMPLETE", "BLOCKED", "FAILED"},
     "BLOCKED": {"TRIAGE", "PREPARE", "IMPLEMENT", "VERIFY", "REVIEW", "CANCELLED"},
     "NEEDS_REPLAN": {"TRIAGE", "CANCELLED"},
-    "NEEDS_HUMAN": {"TRIAGE", "AWAIT_SCOPE_APPROVAL", "AWAIT_PUBLICATION_APPROVAL", "CANCELLED"},
+    "NEEDS_HUMAN": {"TRIAGE", "AWAIT_SCOPE_APPROVAL", PUBLICATION_GATE, "CANCELLED"},
     "FAILED": {"PREPARE", "IMPLEMENT", "VERIFY", "CANCELLED"},
     "UNSAFE": set(),
     "CANCELLED": set(),
@@ -62,7 +95,20 @@ PACKAGE_TRANSITIONS = {
     "PREPARING": {"IMPLEMENTING", "BLOCKED", "FAILED", "CANCELLED"},
     "IMPLEMENTING": {"VERIFYING", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING": {"REVIEW_READY", "IMPLEMENTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "REVIEW_READY": {"PUBLISH_APPROVED", "IMPLEMENTING", "BLOCKED", "FAILED", "CANCELLED"},
+    "REVIEW_READY": {
+        "PUBLISH_APPROVED",
+        "IMPLEMENTING",
+        "BLOCKED",
+        "FAILED",
+        "CANCELLED",
+    },
+    PUBLICATION_GATE: {
+        "PUBLISH_APPROVED",
+        "IMPLEMENTING",
+        "BLOCKED",
+        "FAILED",
+        "CANCELLED",
+    },
     "PUBLISH_APPROVED": {"PUBLISHED", "BLOCKED", "FAILED", "CANCELLED"},
     "PUBLISHED": set(),
     "BLOCKED": {"PREPARING", "IMPLEMENTING", "VERIFYING", "REVIEW_READY", "CANCELLED"},
@@ -73,6 +119,10 @@ PACKAGE_TRANSITIONS = {
 
 class LedgerError(RuntimeError):
     pass
+
+
+class PublicationInvalidated(LedgerError):
+    """The rejected operation also changed the ledger's approval state."""
 
 
 def now() -> str:
@@ -119,11 +169,24 @@ def validate_run_id(run_id: str) -> None:
 def locked(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if sys.platform != "win32":
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        else:
+            while True:  # LK_LOCK gives up after ~10s; keep waiting like flock does.
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
         try:
             yield
         finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            if sys.platform != "win32":
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            else:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -137,7 +200,9 @@ def load(path: Path) -> dict[str, Any]:
 
 def write_atomic(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(prefix="state.", suffix=".json", dir=path.parent)
+    handle, temporary = tempfile.mkstemp(
+        prefix="state.", suffix=".json", dir=path.parent
+    )
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(state, stream, ensure_ascii=False, indent=2, sort_keys=True)
@@ -156,16 +221,18 @@ def event(state: dict[str, Any], kind: str, **fields: Any) -> None:
 
 
 def validate_plan(plan: Any) -> list[dict[str, Any]]:
-    if not isinstance(plan, dict) or not isinstance(plan.get("packages"), list) or not plan["packages"]:
+    packages = plan.get("packages") if isinstance(plan, dict) else None
+    if not isinstance(packages, list) or not packages:
         raise LedgerError("plan must contain a non-empty packages array")
-    packages = plan["packages"]
     ids: set[str] = set()
     for package in packages:
         if not isinstance(package, dict):
             raise LedgerError("every package must be an object")
         package_id = package.get("id")
         if not isinstance(package_id, str) or not PACKAGE_ID.fullmatch(package_id):
-            raise LedgerError("package id must use lowercase letters, digits, and hyphens")
+            raise LedgerError(
+                "package id must use lowercase letters, digits, and hyphens"
+            )
         if package_id in ids:
             raise LedgerError(f"duplicate package id: {package_id}")
         ids.add(package_id)
@@ -189,7 +256,9 @@ def validate_plan(plan: Any) -> list[dict[str, Any]]:
             raise LedgerError(f"{package_id}: self-dependency is not allowed")
         missing = [dependency for dependency in dependencies if dependency not in ids]
         if missing:
-            raise LedgerError(f"{package_id}: unknown dependencies: {', '.join(missing)}")
+            raise LedgerError(
+                f"{package_id}: unknown dependencies: {', '.join(missing)}"
+            )
         graph[package_id] = dependencies
     visiting: set[str] = set()
     visited: set[str] = set()
@@ -210,12 +279,63 @@ def validate_plan(plan: Any) -> list[dict[str, Any]]:
     return packages
 
 
-def mutate(repo: Path, run_id: str, operation: Any) -> dict[str, Any]:
+def plan_sha256(plan: dict[str, Any] | None) -> str | None:
+    if plan is None:
+        return None
+    # Lifecycle updates leave the registered scope intact.
+    packages = [{**package, "status": "PROPOSED"} for package in plan["packages"]]
+    encoded = json.dumps({"packages": packages}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def approval_error(run_id: str, kind: str) -> str:
+    return (
+        f"{kind} approval is required for the current plan and review. Run "
+        f"run_state.py approve --run-id {run_id} --kind {kind} --actor <actor>"
+    )
+
+
+def invalidate_publication(state: dict[str, Any]) -> None:
+    state["approvals"].pop("publication", None)
+    state["state"] = PUBLICATION_GATE
+    if state["plan"] is not None:
+        for package in state["plan"]["packages"]:
+            if package["status"] in {"REVIEW_READY", "PUBLISH_APPROVED"}:
+                package["status"] = PUBLICATION_GATE
+    event(state, "publication_approval_invalidated")
+
+
+def require_approval(state: dict[str, Any], repo: Path, kind: str) -> None:
+    approval = state["approvals"].get(kind)
+    digest = plan_sha256(state["plan"])
+    if approval is not None and digest is not None:
+        if approval.get("plan_sha256") == digest:
+            if kind == "scope":
+                return
+            head = git(repo, "rev-parse", "HEAD")
+            if approval.get("head_sha") == head:
+                return
+    error = approval_error(state["run_id"], kind)
+    if kind == "publication" and (
+        approval is not None or state["state"] == "PUSH_AND_DRAFT_PR"
+    ):
+        invalidate_publication(state)
+        raise PublicationInvalidated(error)
+    raise LedgerError(error)
+
+
+def mutate(
+    repo: Path, run_id: str, operation: Callable[[dict[str, Any]], None]
+) -> dict[str, Any]:
     validate_run_id(run_id)
     path = state_path(repo, run_id)
     with locked(path.parent / ".lock"):
         state = load(path)
-        operation(state)
+        try:
+            operation(state)
+        except PublicationInvalidated:
+            write_atomic(path, state)
+            raise
         write_atomic(path, state)
     return state
 
@@ -254,35 +374,62 @@ def command_init(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_plan(args: argparse.Namespace) -> dict[str, Any]:
-    plan = json.loads(args.file.read_text(encoding="utf-8"))
+    plan_path: Path = args.file
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LedgerError(f"cannot read plan: {exc}") from exc
     packages = validate_plan(plan)
 
     def operation(state: dict[str, Any]) -> None:
         if state["state"] not in {"INGEST", "TRIAGE", "NEEDS_REPLAN"}:
             raise LedgerError("plan can only be registered during intake or triage")
-        if state["plan"] is not None and state["plan"] != {"packages": packages}:
-            if state["state"] != "NEEDS_REPLAN":
-                raise LedgerError("a different plan is already registered; transition to NEEDS_REPLAN first")
-        state["plan"] = {"packages": packages}
-        event(state, "plan_registered", package_ids=[package["id"] for package in packages])
+        new_plan = {"packages": packages}
+        if state["state"] == "NEEDS_REPLAN":
+            state["state"] = "TRIAGE"
+            state["approvals"].clear()
+            event(state, "transition", previous="NEEDS_REPLAN", next_state="TRIAGE")
+        elif state["plan"] is not None:
+            if plan_sha256(state["plan"]) != plan_sha256(new_plan):
+                raise LedgerError(
+                    "a different plan is already registered; "
+                    "transition to NEEDS_REPLAN first"
+                )
+            return
+        state["plan"] = new_plan
+        package_ids = [package["id"] for package in packages]
+        event(state, "plan_registered", package_ids=package_ids)
 
     return mutate(args.repo, args.run_id, operation)
 
 
 def command_approve(args: argparse.Namespace) -> dict[str, Any]:
-    required_state = {"scope": "AWAIT_SCOPE_APPROVAL", "publication": "AWAIT_PUBLICATION_APPROVAL"}[args.kind]
+    required_state = APPROVAL_STATES[args.kind]
 
     def operation(state: dict[str, Any]) -> None:
         if state["state"] != required_state:
             raise LedgerError(f"{args.kind} approval requires state {required_state}")
-        approval = {"actor": args.actor, "at": now(), "note": args.note}
+        digest = plan_sha256(state["plan"])
+        if digest is None:
+            raise LedgerError("register a plan before approving a run")
+        binding = {"plan_sha256": digest}
+        if args.kind == "publication":
+            binding["head_sha"] = git(args.repo, "rev-parse", "HEAD")
         existing = state["approvals"].get(args.kind)
-        if existing:
-            comparable = {"actor": existing["actor"], "note": existing["note"]}
-            if comparable != {"actor": args.actor, "note": args.note}:
+        if existing is not None and all(
+            existing.get(key) == value for key, value in binding.items()
+        ):
+            if (existing["actor"], existing["note"]) != (args.actor, args.note):
                 raise LedgerError(f"conflicting {args.kind} approval already recorded")
             return
-        state["approvals"][args.kind] = approval
+        if args.kind == "publication" and existing is not None:
+            invalidate_publication(state)
+        state["approvals"][args.kind] = {
+            "actor": args.actor,
+            "at": now(),
+            "note": args.note,
+            **binding,
+        }
         event(state, "approval_recorded", approval_kind=args.kind, actor=args.actor)
 
     return mutate(args.repo, args.run_id, operation)
@@ -291,14 +438,16 @@ def command_approve(args: argparse.Namespace) -> dict[str, Any]:
 def command_transition(args: argparse.Namespace) -> dict[str, Any]:
     def operation(state: dict[str, Any]) -> None:
         current = state["state"]
+        if args.to != current and args.to not in TRANSITIONS[current]:
+            raise LedgerError(f"invalid transition: {current} -> {args.to}")
+        if args.to == "PREPARE":
+            require_approval(state, args.repo, "scope")
+        if args.to == "PUSH_AND_DRAFT_PR" or (
+            current == "PUSH_AND_DRAFT_PR" and args.to == "COMPLETE"
+        ):
+            require_approval(state, args.repo, "publication")
         if args.to == current:
             return
-        if args.to not in TRANSITIONS[current]:
-            raise LedgerError(f"invalid transition: {current} -> {args.to}")
-        if args.to == "PREPARE" and "scope" not in state["approvals"]:
-            raise LedgerError("scope approval is required before PREPARE")
-        if args.to == "PUSH_AND_DRAFT_PR" and "publication" not in state["approvals"]:
-            raise LedgerError("publication approval is required before remote writes")
         state["state"] = args.to
         event(state, "transition", previous=current, next_state=args.to, note=args.note)
 
@@ -309,18 +458,27 @@ def command_package(args: argparse.Namespace) -> dict[str, Any]:
     def operation(state: dict[str, Any]) -> None:
         if state["plan"] is None:
             raise LedgerError("register a plan before updating a package")
-        package = next((item for item in state["plan"]["packages"] if item["id"] == args.package_id), None)
+        package = next(
+            (
+                item
+                for item in state["plan"]["packages"]
+                if item["id"] == args.package_id
+            ),
+            None,
+        )
         if package is None:
             raise LedgerError(f"unknown package: {args.package_id}")
         current = package["status"]
+        if args.to != current and args.to not in PACKAGE_TRANSITIONS[current]:
+            raise LedgerError(f"invalid package transition: {current} -> {args.to}")
+        if args.to == "APPROVED":
+            require_approval(state, args.repo, "scope")
+        if args.to == "PUBLISH_APPROVED" or (
+            current == "PUBLISH_APPROVED" and args.to == "PUBLISHED"
+        ):
+            require_approval(state, args.repo, "publication")
         if args.to == current:
             return
-        if args.to not in PACKAGE_TRANSITIONS[current]:
-            raise LedgerError(f"invalid package transition: {current} -> {args.to}")
-        if args.to == "APPROVED" and "scope" not in state["approvals"]:
-            raise LedgerError("scope approval is required before approving a package")
-        if args.to == "PUBLISH_APPROVED" and "publication" not in state["approvals"]:
-            raise LedgerError("publication approval is required before approving package publication")
         package["status"] = args.to
         event(
             state,
@@ -336,12 +494,18 @@ def command_package(args: argparse.Namespace) -> dict[str, Any]:
 
 def command_receipt(args: argparse.Namespace) -> dict[str, Any]:
     def operation(state: dict[str, Any]) -> None:
-        if args.kind in {"push", "draft-pr"} and state["state"] != "PUSH_AND_DRAFT_PR":
-            raise LedgerError("remote receipts require state PUSH_AND_DRAFT_PR")
+        if args.kind in {"push", "draft-pr"}:
+            if state["state"] != "PUSH_AND_DRAFT_PR":
+                raise LedgerError("remote receipts require state PUSH_AND_DRAFT_PR")
+            require_approval(state, args.repo, "publication")
+        if args.kind == "commit" and (
+            args.key != args.value or not COMMIT_SHA.fullmatch(args.value)
+        ):
+            raise LedgerError("commit receipt key and value must be the same full SHA")
         receipt = {"kind": args.kind, "value": args.value, "at": now()}
         existing = state["receipts"].get(args.key)
         if existing:
-            if {"kind": existing["kind"], "value": existing["value"]} != {"kind": args.kind, "value": args.value}:
+            if (existing["kind"], existing["value"]) != (args.kind, args.value):
                 raise LedgerError(f"conflicting receipt key: {args.key}")
             return
         state["receipts"][args.key] = receipt
@@ -372,7 +536,9 @@ def parser() -> argparse.ArgumentParser:
     plan.add_argument("--file", type=Path, required=True)
     plan.set_defaults(handler=command_plan)
 
-    approve = commands.add_parser("approve", help="record a scope or publication approval")
+    approve = commands.add_parser(
+        "approve", help="record a scope or publication approval"
+    )
     approve.add_argument("--repo", type=Path, default=Path.cwd())
     approve.add_argument("--run-id", required=True)
     approve.add_argument("--kind", choices=("scope", "publication"), required=True)
@@ -380,14 +546,18 @@ def parser() -> argparse.ArgumentParser:
     approve.add_argument("--note", default="")
     approve.set_defaults(handler=command_approve)
 
-    transition = commands.add_parser("transition", help="apply a validated state transition")
+    transition = commands.add_parser(
+        "transition", help="apply a validated state transition"
+    )
     transition.add_argument("--repo", type=Path, default=Path.cwd())
     transition.add_argument("--run-id", required=True)
     transition.add_argument("--to", choices=sorted(STATES), required=True)
     transition.add_argument("--note", default="")
     transition.set_defaults(handler=command_transition)
 
-    package = commands.add_parser("package", help="apply a validated work-package transition")
+    package = commands.add_parser(
+        "package", help="apply a validated work-package transition"
+    )
     package.add_argument("--repo", type=Path, default=Path.cwd())
     package.add_argument("--run-id", required=True)
     package.add_argument("--package-id", required=True)
@@ -395,10 +565,16 @@ def parser() -> argparse.ArgumentParser:
     package.add_argument("--note", default="")
     package.set_defaults(handler=command_package)
 
-    receipt = commands.add_parser("receipt", help="record an idempotent artifact or remote receipt")
+    receipt = commands.add_parser(
+        "receipt", help="record an idempotent artifact or remote receipt"
+    )
     receipt.add_argument("--repo", type=Path, default=Path.cwd())
     receipt.add_argument("--run-id", required=True)
-    receipt.add_argument("--kind", choices=("branch", "commit", "push", "draft-pr", "evidence"), required=True)
+    receipt.add_argument(
+        "--kind",
+        choices=("branch", "commit", "push", "draft-pr", "evidence"),
+        required=True,
+    )
     receipt.add_argument("--key", required=True)
     receipt.add_argument("--value", required=True)
     receipt.set_defaults(handler=command_receipt)
@@ -415,11 +591,23 @@ def main() -> int:
     try:
         state = args.handler(args)
     except (LedgerError, OSError, json.JSONDecodeError) as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        error = json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
+        print(error, file=sys.stderr)
         return 2
-    print(json.dumps({"status": "ok", "run": state}, ensure_ascii=False, indent=2, sort_keys=True))
+    result = json.dumps(
+        {"status": "ok", "run": state}, ensure_ascii=False, indent=2, sort_keys=True
+    )
+    print(result)
     return 0
 
 
+def _utf8_output() -> None:
+    # Piped output on Windows uses a legacy code page that cannot encode the UI text.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
+    _utf8_output()
     raise SystemExit(main())

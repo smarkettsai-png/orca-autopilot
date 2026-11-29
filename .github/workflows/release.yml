@@ -5,55 +5,68 @@ on:
     tags:
       - "v*.*.*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   release:
-    runs-on: macos-latest
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: "3.12"
-      - name: Run tests
-        run: python3 -m unittest discover -s tests -v
+          python-version: "3.13"
+      - name: Guard release source
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          python - <<'EOF'
+          import json, os, sys
+          path = "github-issue-workflow-update/release-source.json"
+          with open(path, encoding="utf-8") as handle:
+              source = json.load(handle)
+          if source.get("repository") != os.environ["REPO"]:
+              sys.exit(f"{path} does not name {os.environ['REPO']}")
+          EOF
       - name: Build release assets
         env:
           SOURCE_DATE_EPOCH: "0"
-        run: python3 scripts/build_release.py --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --output dist
-      - uses: oven-sh/setup-bun@v2
-      - name: Verify full bundle installation
-        run: |
-          bundle="github-issue-workflow-full-$GITHUB_REF_NAME"
-          (cd dist && shasum -a 256 -c "$bundle.tar.gz.sha256")
-          tar -xzf "dist/$bundle.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/$bundle"
-          ./scripts/orca-autopilot --install --no-plugin --install-dir "$RUNNER_TEMP/installed" --bin-dir "$RUNNER_TEMP/bin" --skills-dir "$RUNNER_TEMP/skills"
-          cd "$RUNNER_TEMP/installed"
-          rm -rf "$RUNNER_TEMP/$bundle"
-          "$RUNNER_TEMP/bin/orca-autopilot" --help
-          "$RUNNER_TEMP/bin/orca-board" --help
-          test -f "$RUNNER_TEMP/skills/github-issue-handoff/SKILL.md"
-          test -f "$RUNNER_TEMP/skills/github-issue-repair/SKILL.md"
-          test -f "$RUNNER_TEMP/skills/github-issue-autopilot/SKILL.md"
-          test -f "$RUNNER_TEMP/skills/github-issue-workflow-update/SKILL.md"
-          bun -e 'await import(process.env.RUNNER_TEMP + "/installed/orca-plugin/src/worker.ts"); await import(process.env.RUNNER_TEMP + "/installed/orca-plugin/src/tui/app.ts")'
-          bun test "$RUNNER_TEMP/installed/orca-plugin/src"
+        run: >-
+          python scripts/build_release.py
+          --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --output dist
+      # actions/attest-build-provenance v4.2.2; a SHA pin cannot be shorter.
+      # yamllint disable-line rule:line-length
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/*
       - name: Publish stable release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
-          full="github-issue-workflow-full-$GITHUB_REF_NAME.tar.gz"
           notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<EOF
-          **[下载完整安装包 / Download the full bundle]($base/$full)**
+          cat > "$notes" <<'EOF'
+          完整安装包为 `github-issue-workflow-full-*.tar.gz`。
+          解压后运行 `python scripts/orca-autopilot --install`。
+          需要 Python 3.9+ 与 Bun；状态栏插件需要 Orca 1.4.259+。
+          资产均带 GitHub artifact attestation，可用
+          `gh attestation verify <file> --repo <owner>/<repo>` 校验。
 
-          含 \`orca-autopilot\` 终端控制台、Orca 状态栏插件和四个内置 Agent Skill。解压后运行 \`./scripts/orca-autopilot --install\` 即可一次性独立安装全部组件（安装完成后可删除解压目录）。安装需要 Python 3，运行控制台建议使用 Bun；状态栏入口需要 Orca 1.4.259+。
-
-          Extract and run \`./scripts/orca-autopilot --install\` to install the CLI, Orca Autopilot plugin, and all four bundled Skills standalone (you can delete the extracted folder afterward). The smaller archive without \`-full-\` is for existing Skill updaters.
+          Extract the full bundle and run
+          `python scripts/orca-autopilot --install`.
+          Every asset carries a GitHub artifact attestation.
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --notes-file "$notes" --title "$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --generate-notes --notes-file "$notes" --title "$GITHUB_REF_NAME"

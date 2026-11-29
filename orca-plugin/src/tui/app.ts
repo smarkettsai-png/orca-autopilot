@@ -1,11 +1,10 @@
 #!/usr/bin/env bun
 // Interactive Claude Code-style Terminal TUI for GitHub Issue Workflow.
 // Features an always-ready bottom composer, slash command palette (/bug, /direct,
-// /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, bracketed paste,
-// and macOS clipboard screenshot paste (^V).
+// /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
-import { basename, resolve } from 'node:path'
-import type { IssueKind, NeedsYouItem, SavedAttachment, SubmitMode } from '../protocol'
+import { basename } from 'node:path'
+import type { IssueKind, NeedsYouItem, SubmitMode } from '../protocol'
 import {
   appendInlineAttachment,
   backspaceWithInlineAttachments,
@@ -22,7 +21,6 @@ import {
 import { InputParser, type InputEvent } from './input'
 import {
   attachLocalFilePaths,
-  captureClipboardAttachments,
   formatDefaultTerminalTitle,
   formatOscTitleSequence,
   loadBoardSnapshot,
@@ -82,7 +80,7 @@ export function parseTuiCliArgs(
       targetPath = arg
     }
   }
-  const cleanTitle = title !== undefined ? sanitizeTerminalTitle(title) : ''
+  const cleanTitle = title === undefined ? '' : sanitizeTerminalTitle(title)
   return {
     targetPath: targetPath || fallbackCwd,
     ...(cleanTitle ? { title: cleanTitle } : {})
@@ -110,7 +108,7 @@ export class IssueBoardTui {
   private cleanedUp = false
 
   constructor(targetPath: string, options?: IssueBoardTuiOptions) {
-    this.targetPath = resolve(targetPath)
+    this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
@@ -487,10 +485,6 @@ export class IssueBoardTui {
         c.text = existingTokens
         void this.handleStopAutopilot()
         return
-      case 'paste':
-        c.text = existingTokens
-        void this.handlePasteClipboardImage()
-        return
       case 'title':
         c.text = existingTokens
         void this.handleRenameTerminal(arg)
@@ -658,9 +652,6 @@ export class IssueBoardTui {
         void this.handleSyncDivergedBranch(item)
         return
       }
-      case 'reply-paste-image':
-        void this.handlePasteClipboardImage()
-        return
       case 'remove-composer-attachment': {
         const id = Number(payload)
         const c = this.state.composer
@@ -752,10 +743,6 @@ export class IssueBoardTui {
     if (ev.type === 'key') {
       if (ev.key === 'tab' && ev.shift) {
         this.cycleIssueKind()
-        return
-      }
-      if (ev.ctrl && ev.key === 'v') {
-        void this.handlePasteClipboardImage()
         return
       }
       if (ev.ctrl && ev.key === 'u') {
@@ -955,8 +942,6 @@ export class IssueBoardTui {
       if (ev.type === 'key') {
         if (ev.key === 'enter') {
           void this.handleReplySubmit()
-        } else if (ev.ctrl && ev.key === 'v') {
-          void this.handlePasteClipboardImage()
         } else if (ev.ctrl && ev.key === 'u') {
           modal.text = ''
           modal.attachments = []
@@ -993,42 +978,10 @@ export class IssueBoardTui {
     }
   }
 
-  private async handlePasteClipboardImage() {
-    const repoPath = this.state.snapshot?.repoPath || this.targetPath
-    let attached: SavedAttachment[]
-    try {
-      attached = await captureClipboardAttachments(repoPath)
-    } catch (err) {
-      this.showError(err instanceof Error ? err.message : String(err))
-      return
-    }
-    if (attached.length === 0) {
-      this.showError('剪贴板中未检测到图片或文件')
-      return
-    }
-    if (this.state.modal.type === 'reply') {
-      for (const att of attached) {
-        const next = appendInlineAttachment(this.state.modal.text, this.state.modal.attachments, att)
-        this.state.modal.text = next.text
-        this.state.modal.attachments = next.attachments
-      }
-      this.render()
-      return
-    }
-    const c = this.state.composer
-    for (const att of attached) {
-      const next = appendInlineAttachment(c.text, c.attachments, att)
-      c.text = next.text
-      c.attachments = next.attachments
-    }
-    c.slashIndex = 0
-    this.render()
-  }
-
   private async handleComposerSubmit(overrideText?: string) {
     const c = this.state.composer
     if (c.submitting) return
-    const rawText = overrideText !== undefined ? overrideText : c.text
+    const rawText = overrideText ?? c.text
     const cleanedText = stripInlineAttachmentTokens(rawText, c.attachments)
     const { title, details } = splitComposerText(cleanedText)
     if (!title) {
@@ -1165,13 +1118,12 @@ export class IssueBoardTui {
     const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
     const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
     const lower = arg.trim().toLowerCase()
-    const nextMode: 'standard' | 'lite' = ['off', 'standard', 'full', '关闭', '标准'].includes(lower)
-      ? 'standard'
-      : ['on', 'lite', 'solo', '开启', '轻量'].includes(lower)
-        ? 'lite'
-        : snap?.workerMode === 'lite'
-          ? 'standard'
-          : 'lite'
+    let nextMode: 'standard' | 'lite' = snap?.workerMode === 'lite' ? 'standard' : 'lite'
+    if (['off', 'standard', 'full', '关闭', '标准'].includes(lower)) {
+      nextMode = 'standard'
+    } else if (['on', 'lite', 'solo', '开启', '轻量'].includes(lower)) {
+      nextMode = 'lite'
+    }
 
     this.state.loading = true
     this.render()
@@ -1258,14 +1210,14 @@ export class IssueBoardTui {
   }
 }
 
-// Run when executed directly
-const isDirectEntry =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  resolve(process.argv[1]).endsWith('app.ts')
-
-if (isDirectEntry) {
-  const { targetPath, title } = parseTuiCliArgs(process.argv.slice(2))
+if (import.meta.main) {
+  const argv = process.argv.slice(2)
+  // --help works without a TTY, so CI can smoke-test that the module graph loads.
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write('用法: orca-autopilot [项目目录] [--title 名称]\n')
+    process.exit(0)
+  }
+  const { targetPath, title } = parseTuiCliArgs(argv)
   const app = new IssueBoardTui(targetPath, { title })
   app.start()
 }

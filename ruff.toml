@@ -1,0 +1,5 @@
+# Ruff 0.17.6. Use the same version as scripts/check.py and CI.
+target-version = "py39"
+
+[lint]
+select = ["E", "F", "I001", "UP035", "UP017", "S608", "SIM117", "S108"]

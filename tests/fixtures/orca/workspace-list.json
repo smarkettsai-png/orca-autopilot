@@ -1,0 +1,49 @@
+{
+  "workspaces": [
+    {
+      "id": "identity:fixture-local",
+      "kind": "worktree",
+      "name": "repo",
+      "project": "repo",
+      "projectId": "project-repo-local",
+      "path": "D:\\orca-fixture\\repo",
+      "branch": "refs/heads/main",
+      "hostId": "local"
+    },
+    {
+      "id": "identity:fixture-ssh",
+      "kind": "worktree",
+      "name": "ssh-repo",
+      "project": "ssh-repo",
+      "projectId": "project-repo-ssh",
+      "path": "/srv/orca-fixture/ssh-repo",
+      "branch": "refs/heads/main",
+      "hostId": "ssh:fixture-target",
+      "_unproven": true
+    },
+    {
+      "id": "identity:fixture-remote",
+      "kind": "worktree",
+      "name": "repo",
+      "project": "repo",
+      "projectId": "project-repo-remote",
+      "path": "/srv/orca-fixture/repo",
+      "branch": "refs/heads/main",
+      "hostId": "runtime:env-fixture",
+      "_unproven": true
+    },
+    {
+      "id": "folder:fixture-legacy",
+      "kind": "folder",
+      "name": "legacy",
+      "project": null,
+      "projectId": null,
+      "path": "D:/orca-fixture/legacy",
+      "branch": null,
+      "hostId": null,
+      "_unproven": true
+    }
+  ],
+  "truncated": false,
+  "_unproven": true
+}

@@ -1,0 +1,30 @@
+{
+  "id": "repo-list-fixture",
+  "ok": true,
+  "result": {
+    "repos": [
+      {
+        "id": "repo-local",
+        "path": "D:\\orca-fixture\\repo",
+        "displayName": "repo",
+        "kind": "git",
+        "addedAt": 0,
+        "gitUsername": "fixture-user",
+        "agentWorkspaceTrust": "pre-trust"
+      },
+      {
+        "id": "repo-other",
+        "path": "D:/orca-fixture/other",
+        "displayName": "other",
+        "kind": "git",
+        "addedAt": 0,
+        "gitUsername": "fixture-user",
+        "agentWorkspaceTrust": "pre-trust"
+      }
+    ],
+    "repoIconIds": {}
+  },
+  "_meta": {
+    "runtimeId": "runtime-fixture-local"
+  }
+}

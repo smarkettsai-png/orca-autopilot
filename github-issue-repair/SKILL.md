@@ -59,6 +59,14 @@ For the first approved package, run sequentially. For a later approved batch, us
 
 Pause and replan if actual touched files, dependencies, or shared contracts differ materially from the plan. Serialize, combine, defer, or ask the user; never silently drop a conflicting package.
 
+每次提交後，在該修復 worktree 執行 `git rev-parse HEAD` 取得完整 SHA，再記錄回執。可用相同 SHA 重跑指令以復原中斷的步驟。
+
+```text
+python <repair>/scripts/run_state.py receipt --run-id <id> --kind commit --key <sha> --value <sha>
+```
+
+Autopilot 的完整模式會比對回報的 `head_sha`、worktree 當前 HEAD 與提交回執。Lite 模式只比對 worktree HEAD，且合併時仍會指定已驗證的 SHA。Lite 模式沒有經審查的提交回執。
+
 ## Verify independently
 
 After implementation, run mechanical checks and use a reviewer with fresh context. The worker's summary is not verification.
@@ -74,6 +82,10 @@ Missing or inconclusive evidence produces `BLOCKED` or `NEEDS_HUMAN`, not succes
 ## Publish and recover
 
 Default to one draft PR per independently reviewable work package. Combine or stack only when dependencies make that boundary necessary and the user approved it.
+
+`approve --kind scope` 核准已登錄的計畫。重新登錄計畫後，須在 `AWAIT_SCOPE_APPROVAL` 取得新的範圍核准。
+
+在修復 worktree 執行 `run_state.py approve --run-id <id> --kind publication --actor <actor>`，將發布核准綁定在當前計畫和 Git HEAD。發布前若計畫或 HEAD 已變更，或舊核准缺少綁定資料，請重新審查後重跑該指令，再重試套件和 run 的發布轉換。
 
 The PR body must include linked Issues without automatic closing keywords, base/head SHAs, root cause, change summary, acceptance-criteria mapping, exact verification evidence, skipped checks, dependencies, residual risks, and agent provenance.
 
