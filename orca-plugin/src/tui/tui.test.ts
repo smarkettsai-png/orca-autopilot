@@ -40,6 +40,7 @@ import {
   openUrlInBrowser,
   parseAgentLaunchResult,
   parseLocalFilePaths,
+  PI_WORKFLOW_PREAMBLE,
   sanitizeTerminalTitle,
   setOrcaTerminalTitle,
   stopAutopilot,
@@ -2688,5 +2689,64 @@ test('IssueBoardTui preserves inline attachments across multi-file paste and sla
     assert.equal(internal.state.composer.attachments.length, 2)
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('console launches prepend the workflow-skill preamble only for pi', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tui-pi-preamble-'))
+  try {
+    mkdirSync(join(root, '.git'), { recursive: true })
+    const launches: Array<{ agent: string; prompt: string }> = []
+    const runner = async (cmd: string, args: string[]) => {
+      if (cmd === 'git' && args.includes('branch')) return { exitCode: 0, stdout: 'main\n', stderr: '' }
+      if (cmd === 'git' && args.includes('--git-common-dir')) return { exitCode: 0, stdout: '.git\n', stderr: '' }
+      if (cmd === 'git' && args.includes('rebase')) return { exitCode: 1, stdout: '', stderr: 'conflict' }
+      if (cmd === 'orca' && args[0] === 'agent' && args[1] === 'launch') {
+        launches.push({
+          agent: args[args.indexOf('--agent') + 1] ?? '',
+          prompt: args[args.indexOf('--prompt') + 1] ?? ''
+        })
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ result: { outcome: { kind: 'terminal', handle: 'term_' + launches.length } } }),
+          stderr: ''
+        }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+    for (const agent of ['pi', 'codex']) {
+      rmSync(join(root, '.git', 'autopilot-local-dev.lock.json'), { force: true })
+      for (const mode of ['local', 'handoff'] as const) {
+        await submitIssueFromTui({
+          repoPath: root,
+          repository: 'acme/demo',
+          autopilotInstalled: true,
+          defaultAgent: agent,
+          mode,
+          kind: 'bug',
+          title: 'fix ' + mode,
+          pendingHandoffs: new Map<string, PendingHandoff>(),
+          runner
+        })
+      }
+      await syncDivergedBranchFromTui({
+        repoPath: root,
+        syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: true, dirty: false },
+        defaultAgent: agent,
+        runner
+      })
+    }
+    assert.equal(launches.length, 6)
+    const [piLocal, piHandoff, piSync, codexLocal, codexHandoff, codexSync] = launches
+    for (const [pi, codex] of [[piLocal, codexLocal], [piHandoff, codexHandoff], [piSync, codexSync]]) {
+      assert.equal(pi.agent, 'pi')
+      assert.equal(codex.agent, 'codex')
+      assert.ok(pi.prompt.includes('/skill:dynamic-work-flow-guide'))
+      assert.equal(codex.prompt.includes('dynamic-work-flow-guide'), false)
+      assert.equal(pi.prompt, PI_WORKFLOW_PREAMBLE + codex.prompt)
+    }
+    assert.ok(piLocal.prompt.includes('单会话本地直改模式'))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

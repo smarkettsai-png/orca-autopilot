@@ -2507,7 +2507,24 @@ def ensure_orca_run(config: dict[str, Any], ledger: Ledger) -> str:
     return run_id
 
 
-def create_orca_task(config: dict[str, Any], run_id: str, run: dict[str, Any]) -> str:
+PI_WORKFLOW_PREAMBLE = (
+    "Before taking any task action, apply `/skill:dynamic-work-flow-guide` and "
+    "use it to plan the work below. If that skill is unavailable, say so and "
+    "continue without claiming it ran. Every instruction and constraint below "
+    "still applies.\n\n"
+)
+
+
+def task_spec_for(
+    run: dict[str, Any], config: dict[str, Any], agent: str | None
+) -> str:
+    prompt = prompt_for(run, config)
+    return PI_WORKFLOW_PREAMBLE + prompt if agent == "pi" else prompt
+
+
+def create_orca_task(
+    config: dict[str, Any], run_id: str, run: dict[str, Any], agent: str | None
+) -> str:
     response = orca_call(
         config,
         "orchestration",
@@ -2519,7 +2536,7 @@ def create_orca_task(config: dict[str, Any], run_id: str, run: dict[str, Any]) -
         "--display-name",
         f"#{run['issue_number']} {run['title']}",
         "--spec",
-        prompt_for(run, config),
+        task_spec_for(run, config, agent),
     )
     task_id = nested_value(
         response, ("result", "task", "id"), ("result", "taskId"), ("result", "id")
@@ -2724,7 +2741,11 @@ def dispatch_one(
                 ["git", "-C", str(repository["repo_path"]), "fetch", "origin"],
                 timeout=COMMAND_TIMEOUT_SECONDS,
             )
-        candidate_task_id = create_orca_task(config, run_id, run)
+        try:
+            spec_agent: str | None = select_agent(issue, config)
+        except WatcherError:
+            spec_agent = None  # select_agent below re-raises once the task exists
+        candidate_task_id = create_orca_task(config, run_id, run, spec_agent)
         ledger.ensure_orca_identity_available(
             run["node_id"], attempt, "orca_task_id", candidate_task_id
         )

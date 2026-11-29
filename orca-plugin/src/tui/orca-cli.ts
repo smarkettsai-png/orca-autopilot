@@ -1282,6 +1282,16 @@ export async function loadBoardSnapshot(
   }
 }
 
+export const PI_WORKFLOW_PREAMBLE =
+  'Before taking any task action, apply `/skill:dynamic-work-flow-guide` and use it to plan the work below. ' +
+  'If that skill is unavailable, say so and continue without claiming it ran. ' +
+  'Every instruction and constraint below still applies.\n\n'
+
+// Pi plans console tasks through dynamic-work-flow-guide; other agents keep their prompt unchanged.
+export function withAgentPreamble(agent: string, prompt: string): string {
+  return agent === 'pi' ? PI_WORKFLOW_PREAMBLE + prompt : prompt
+}
+
 export async function submitIssueFromTui(params: {
   repoPath: string
   repository: string | null
@@ -1342,14 +1352,14 @@ export async function submitIssueFromTui(params: {
       // Best-effort lock write; coordinator still guards dirty/ahead local branch.
     }
 
-    const prompt = buildLocalDevPrompt({
+    const prompt = withAgentPreamble(agent, buildLocalDevPrompt({
       repoPath: params.repoPath,
       branch,
       title,
       details: params.details,
       savedAttachments,
       lockPath
-    })
+    }))
 
     const launchRes = await runner(
       'orca',
@@ -1448,7 +1458,7 @@ export async function submitIssueFromTui(params: {
   const pluginRoot = resolvePluginRootFromTui()
   const skillPaths = findBundledHandoffSkill(pluginRoot)
   const agent = await resolvePreferredAgent(params.defaultAgent, runner)
-  const prompt = buildHandoffPrompt({
+  const prompt = withAgentPreamble(agent, buildHandoffPrompt({
     repoPath: params.repoPath,
     repository: params.repository,
     kind: params.kind,
@@ -1458,7 +1468,7 @@ export async function submitIssueFromTui(params: {
     savedAttachments,
     autopilotInstalled: params.autopilotInstalled,
     skillPaths
-  })
+  }))
 
   const launchRes = await runner(
     'orca',
@@ -1671,7 +1681,7 @@ export async function syncDivergedBranchFromTui(params: {
   }
 
   const agent = await resolvePreferredAgent(params.defaultAgent, runner)
-  const prompt = [
+  const prompt = withAgentPreamble(agent, [
     `当前仓库（${params.repoPath}）的本地分支 \`${branch}\` 与远端 \`${remoteRef}\` 分叉（本地领先 ${params.syncBranch.ahead} 个提交、落后 ${params.syncBranch.behind} 个提交）。`,
     '请帮用户全自动安全同步，不要丢弃用户的任何未提交改动或本地提交：',
     '1. 先检查 `git status` 与 `git log --left-right --oneline HEAD...origin/' + branch + '`。',
@@ -1679,7 +1689,7 @@ export async function syncDivergedBranchFromTui(params: {
     '3. 逐一解决所有冲突，同时保留本地与远端的有效改动。',
     '4. 冲突解完后恢复之前的暂存改动（如有），并运行仓库测试验证通过。',
     '5. 若工作区干净且测试全部通过，把同步后的 `' + branch + '` 推送到 `origin`，让后续自动同步恢复正常；若遇到需要人工拍板的语义冲突，向用户简明说明。'
-  ].join('\n')
+  ].join('\n'))
 
   const launchRes = await runner(
     'orca',

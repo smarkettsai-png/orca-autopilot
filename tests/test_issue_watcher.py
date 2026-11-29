@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import os
 import subprocess
@@ -632,6 +633,93 @@ class IssueWatcherTests(unittest.TestCase):
             WATCHER.select_agent(
                 {"labels": [{"name": "agent:codex"}, {"name": "agent:claude"}]}, config
             )
+
+    def test_pi_task_spec_prepends_workflow_skill_in_every_mode(self) -> None:
+        base_run = {
+            "url": self.issue()["url"],
+            "issue_number": 1,
+            "attempt_number": 1,
+            "run_id": "run-9",
+        }
+        conflict_run = dict(
+            base_run,
+            conflict_context={"pr_url": "https://github.com/o/r/pull/7"},
+        )
+        cases = (("standard", base_run), ("lite", base_run), ("standard", conflict_run))
+        self.assertIn("/skill:dynamic-work-flow-guide", WATCHER.PI_WORKFLOW_PREAMBLE)
+        for mode, run in cases:
+            config = self.config()
+            config.setdefault("policy", {})["worker_mode"] = mode
+            original = WATCHER.prompt_for(run, config)
+            with self.subTest(mode=mode, conflict="conflict_context" in run):
+                self.assertEqual(
+                    WATCHER.PI_WORKFLOW_PREAMBLE + original,
+                    WATCHER.task_spec_for(run, config, "pi"),
+                )
+                for agent in ("codex", "claude"):
+                    spec = WATCHER.task_spec_for(run, config, agent)
+                    self.assertEqual(original, spec)
+
+    def test_dispatch_builds_task_spec_for_the_finally_selected_agent(self) -> None:
+        cases = (
+            ("pi", [], "pi"),
+            ("codex", [{"name": "agent:pi"}], "pi"),
+            ("pi", [{"name": "agent:codex"}], "codex"),
+            ("codex", [], "codex"),
+        )
+        for (default_agent, labels, expected), mode in itertools.product(
+            cases, ("standard", "lite")
+        ):
+            with self.subTest(default=default_agent, labels=labels, mode=mode):
+                config = self.config()
+                config["orca"]["allowed_agents"].append("pi")
+                config["orca"]["default_agent"] = default_agent
+                config.setdefault("policy", {})["worker_mode"] = mode
+                ledger = WATCHER.Ledger(
+                    self.root / f"spec-{default_agent}-{expected}-{mode}.db",
+                    lease_seconds=20,
+                )
+                self.addCleanup(ledger.close)
+                issue = self.issue()
+                ledger.enqueue(issue)
+                claimed = ledger.claim_next()
+                assert claimed is not None
+                eligible = dict(issue, author={"login": "owner"}, labels=labels)
+                with (
+                    mock.patch.object(WATCHER, "github_login", return_value="owner"),
+                    mock.patch.object(WATCHER, "list_issues", return_value=[eligible]),
+                    mock.patch.object(
+                        WATCHER,
+                        "orca_call",
+                        side_effect=[
+                            {"ok": True, "result": {"task": {"id": "task-1"}}},
+                            {
+                                "ok": True,
+                                "result": {
+                                    "dispatch": {"id": "dispatch-1"},
+                                    "worktree": {
+                                        "id": f"repo::{self.root / 'issue-1'}",
+                                        "path": str(self.root / "issue-1"),
+                                        "branch": "refs/heads/issue-1",
+                                    },
+                                },
+                            },
+                            {"ok": True, "result": {}},
+                        ],
+                    ) as orca_call,
+                ):
+                    WATCHER.dispatch_one(config, ledger, "run-1", claimed)
+                task_argv = orca_call.call_args_list[0].args[1:]
+                self.assertEqual(("orchestration", "task-create"), task_argv[:2])
+                spec = task_argv[task_argv.index("--spec") + 1]
+                preamble = WATCHER.PI_WORKFLOW_PREAMBLE
+                body = spec.removeprefix(preamble) if expected == "pi" else spec
+                self.assertEqual(expected == "pi", spec.startswith(preamble))
+                self.assertNotIn("dynamic-work-flow-guide", body)
+                self.assertEqual(mode == "lite", "lite single-session mode" in body)
+                argv = orca_call.call_args_list[1].args[1:]
+                self.assertEqual(("orchestration", "worker-start"), argv[:2])
+                self.assertEqual(expected, argv[argv.index("--agent") + 1])
 
     def test_dispatch_creates_orca_child_worker_with_selected_agent(self) -> None:
         self.assert_worker_start_launch_args("codex", [])
