@@ -13,8 +13,11 @@ import {
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, win32 } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { parseRepositorySlug } from './issue-input'
+import type { DirectIssueInput, PublicAttachment } from './issue-input'
 import type {
   AttachmentPayload,
   BoardSnapshot,
@@ -889,12 +892,16 @@ export function buildIssueBody(
   title: string,
   details?: string,
   followUpOf?: number | null,
-  savedAttachments: SavedAttachment[] = []
+  attachments: PublicAttachment[] = []
 ): string {
-  const kindLabel = kind === 'bug' ? '问题修复 (Bug)' : kind === 'polish' ? '体验优化' : '新功能需求'
+  const kindLabels = {
+    bug: '问题修复 (Bug)',
+    polish: '体验优化',
+    feature: '新功能需求'
+  } satisfies Record<IssueKind, string>
   const lines: string[] = [
     `## 任务类型`,
-    kindLabel,
+    kindLabels[kind],
     '',
     `## 期望效果`,
     details && details.trim() ? details.trim() : title.trim()
@@ -902,44 +909,48 @@ export function buildIssueBody(
   if (followUpOf && Number.isInteger(followUpOf) && followUpOf > 0) {
     lines.push('', `## 关联说明`, `针对 #${followUpOf} 的后续调整/补充验收意见。`)
   }
-  if (savedAttachments.length > 0) {
-    lines.push('', `## 附件（本地截图与文件）`, `本地 AI 助手可直接读取以下路径查看截图或参考文件：`)
-    for (const att of savedAttachments) {
-      const tag = att.mimeType.startsWith('image/') ? '截图' : '文件'
-      lines.push(`- [${tag}] \`${att.path}\` (${att.name}, ${formatBytes(att.size)})`)
-    }
-  }
   lines.push(
     '',
-    `## 验收标准`,
-    `- [ ] 实现上述期望效果，且不破坏现有正常功能`,
-    `- [ ] 完成后在总结中用简洁的非技术语言说明改动与验证结果`
+    '## 验收标准',
+    '- [ ] 实现上述期望效果，且不破坏现有正常功能',
+    '- [ ] 完成后在总结中用简洁的非技术语言说明改动与验证结果'
   )
-  return lines.join('\n')
+  return appendPublicAttachments(lines.join('\n'), attachments)
 }
 
-export async function createAgentReadyIssue(
-  input: CreateIssueInput,
+function appendPublicAttachments(body: string, attachments: readonly PublicAttachment[]): string {
+  if (attachments.length === 0) return body
+  const lines = attachments.map(({ name, sizeBytes, mime }) => {
+    const tag = mime?.startsWith('image/') ? '截图' : '文件'
+    const filename = win32.basename(name).replace(/[\r\n]/g, ' ')
+    return '- [' + tag + '] ' + filename + ' (' + formatBytes(sizeBytes) + ')'
+  })
+  return [body, '', '## 附件', ...lines].join('\n')
+}
+
+export async function createDirectIssue(
+  input: DirectIssueInput,
   runner: CommandRunner = defaultRunner
 ): Promise<CreateIssueResult> {
   const title = input.title.trim()
-  if (!title) {
-    throw new Error('请输入任务标题或问题描述')
+  if (!title) throw new Error('请输入任务标题或问题描述')
+  const repoArgs = ['--repo', input.repository]
+
+  // The built-in label may already exist.
+  if (input.labels.includes('agent-ready')) {
+    await runner(
+      'gh',
+      ['label', 'create', 'agent-ready', '--color', '0E8A16', '--description', 'Ready for automated agent execution', ...repoArgs],
+      { timeoutMs: 10_000 }
+    )
   }
-  const savedAttachments = saveAttachmentsLocally(input.repoPath, input.attachments)
 
-  // Ensure agent-ready label exists (best-effort, ignore if already present)
-  await runner(
-    'gh',
-    ['label', 'create', 'agent-ready', '--color', '0E8A16', '--description', 'Ready for automated agent execution'],
-    { cwd: input.repoPath, timeoutMs: 10_000 }
-  )
-
-  const body = buildIssueBody(input.kind, title, input.details, input.followUpOf, savedAttachments)
+  const body = appendPublicAttachments(input.body, input.attachments)
+  const labelArgs = input.labels.flatMap((label) => ['--label', label])
   const res = await runner(
     'gh',
-    ['issue', 'create', '--title', title, '--body', body, '--label', 'agent-ready'],
-    { cwd: input.repoPath, timeoutMs: 20_000 }
+    ['issue', 'create', '--title', title, '--body', body, ...labelArgs, ...repoArgs],
+    { timeoutMs: 20_000 }
   )
   if (res.exitCode !== 0) {
     throw new Error(res.stderr.trim() || '创建 GitHub Issue 失败，请确认 gh 已登录')
@@ -952,8 +963,31 @@ export async function createAgentReadyIssue(
     issueNumber: numMatch ? Number(numMatch[1]) : null,
     url,
     title,
-    savedAttachments
+    savedAttachments: []
   }
+}
+
+// The TUI migrates to createDirectIssue in U7a.
+export async function createAgentReadyIssue(
+  input: CreateIssueInput,
+  runner: CommandRunner = defaultRunner
+): Promise<CreateIssueResult> {
+  const title = input.title.trim()
+  if (!title) throw new Error('请输入任务标题或问题描述')
+  if (input.details?.split(/\r?\n/).includes('本地附件路径：')) {
+    throw new Error('請更新 Orca Autopilot TUI，再直接送出含附件的 Issue。')
+  }
+  const { repository } = await resolveGitRepository(input.repoPath, runner)
+  const slug = parseRepositorySlug(repository ?? '')
+  const savedAttachments = saveAttachmentsLocally(input.repoPath, input.attachments)
+  const result = await createDirectIssue({
+    repository: slug,
+    title,
+    body: buildIssueBody(input.kind, title, input.details, input.followUpOf),
+    labels: ['agent-ready'],
+    attachments: savedAttachments.map(({ name, size, mimeType }) => ({ name, sizeBytes: size, mime: mimeType }))
+  }, runner)
+  return { ...result, savedAttachments }
 }
 
 const TERMINAL_CHROME_PATTERNS: readonly RegExp[] = [
@@ -1460,7 +1494,7 @@ export function resolvePluginRootDir(): string {
   try {
     const fileUrl = import.meta.url
     if (fileUrl.startsWith('file://')) {
-      return resolve(dirname(new URL(fileUrl).pathname), '..')
+      return resolve(dirname(fileURLToPath(fileUrl)), '..')
     }
   } catch {
     // ignore
@@ -1538,7 +1572,8 @@ export function syncBundledSkillsAndCli(
   }
 
   const cliScript = join(repoRoot, 'scripts', 'orca-autopilot')
-  if (existsSync(cliScript)) {
+  if (process.platform !== 'win32') {
+    if (!existsSync(cliScript)) return { syncedSkillDirs, installedCliPaths }
     try {
       chmodSync(cliScript, 0o755)
     } catch {

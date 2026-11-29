@@ -7,6 +7,7 @@ import {
   buildAutopilotInstallArgs,
   buildHandoffPrompt,
   buildIssueBody,
+  createDirectIssue,
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
   extractTerminalQuestion,
@@ -26,33 +27,40 @@ import {
   summarizePrChecks,
   syncBundledSkillsAndCli
 } from './board-data'
+import { parseRepositorySlug } from './issue-input'
+import { fakeOrcaRunner } from './test-support/fake-orca'
 
 test('parseGithubRepoFromRemote handles SSH and HTTPS GitHub URLs', () => {
-  assert.equal(
-    parseGithubRepoFromRemote('git@github.com:Niall-Young/orca-autopilot.git'),
-    'Niall-Young/orca-autopilot'
-  )
-  assert.equal(
-    parseGithubRepoFromRemote('https://github.com/Niall-Young/orca-autopilot.git'),
-    'Niall-Young/orca-autopilot'
-  )
+  assert.equal(parseGithubRepoFromRemote('git@github.com:owner/repo.git'), 'owner/repo')
+  assert.equal(parseGithubRepoFromRemote('https://github.com/owner/repo.git'), 'owner/repo')
   assert.equal(parseGithubRepoFromRemote('https://gitlab.com/org/repo.git'), null)
 })
 
-test('buildIssueBody includes kind, details, follow-up, and local attachment paths', () => {
-  const body = buildIssueBody('bug', '导出按钮无响应', '点击页面右上角导出按钮后没有下载', 42, [
-    {
-      name: 'error.png',
-      mimeType: 'image/png',
-      size: 2048,
-      path: '/tmp/attachments/01-error.png'
-    }
+test('issue body has no local path', () => {
+  const privatePath = join(tmpdir(), 'private', '01-error.png')
+  const attachment = { name: 'error.png', mime: 'image/png', sizeBytes: 2048, path: privatePath }
+  const body = buildIssueBody('bug', '导出按钮无响应', '点击页面右上角导出按钮后没有下载', 42, [attachment])
+  assert.match(body, /问题修复 \(Bug\)/)
+  assert.match(body, /针对 #42 的后续调整/)
+  assert.match(body, /点击页面右上角导出按钮后没有下载/)
+  assert.match(body, /error\.png/)
+  assert.match(body, /2\.0 KB/)
+  assert.equal(body.includes(privatePath), false)
+})
+
+test('gh writes carry --repo', async () => {
+  const repository = parseRepositorySlug('owner/repo')
+  const result = { stdout: 'https://github.com/owner/repo/issues/42\n', stderr: '', exitCode: 0 }
+  const runner = fakeOrcaRunner([
+    { cmd: 'gh', args: ['label', 'create', 'agent-ready', '--color', '0E8A16', '--description', 'Ready for automated agent execution', '--repo', repository], result },
+    { cmd: 'gh', args: ['issue', 'create', '--title', 'Fix export', '--body', 'Export fails', '--label', 'agent-ready', '--repo', repository], result }
   ])
-  assert.equal(body.includes('问题修复 (Bug)'), true)
-  assert.equal(body.includes('针对 #42 的后续调整'), true)
-  assert.equal(body.includes('点击页面右上角导出按钮后没有下载'), true)
-  assert.equal(body.includes('## 附件（本地截图与文件）'), true)
-  assert.equal(body.includes('/tmp/attachments/01-error.png'), true)
+  const input = { repository, title: 'Fix export', body: 'Export fails', labels: ['agent-ready'], attachments: [] }
+  const created = await createDirectIssue(input, runner)
+  assert.equal(created.issueNumber, 42)
+  assert.deepEqual(runner.calls.map(({ args }) => [args[0], args[1], args[args.indexOf('--repo') + 1]]), [
+    ['label', 'create', repository], ['issue', 'create', repository]
+  ])
 })
 
 test('saveAttachmentsLocally writes decoded files into isolated state folder', () => {
@@ -173,6 +181,7 @@ test('mergeBoardItems separates needsYou, inProgress, and completed cleanly', ()
 })
 
 test('buildHandoffPrompt embeds skill paths, attachments, follow-up, and autopilot label rule', () => {
+  const attachmentPath = join(tmpdir(), 'attachments', '01-shot.png')
   const prompt = buildHandoffPrompt({
     repoPath: '/Users/demo/project',
     repository: 'owner/repo',
@@ -185,7 +194,7 @@ test('buildHandoffPrompt embeds skill paths, attachments, follow-up, and autopil
         name: 'shot.png',
         mimeType: 'image/png',
         size: 1024,
-        path: '/tmp/attachments/01-shot.png'
+        path: attachmentPath
       }
     ],
     autopilotInstalled: true,
@@ -201,7 +210,7 @@ test('buildHandoffPrompt embeds skill paths, attachments, follow-up, and autopil
   assert.equal(prompt.includes('https://github.com/owner/repo'), true)
   assert.equal(prompt.includes('Bug（问题修复）'), true)
   assert.equal(prompt.includes('针对 #18 的后续调整'), true)
-  assert.equal(prompt.includes('/tmp/attachments/01-shot.png'), true)
+  assert.equal(prompt.includes(attachmentPath), true)
   assert.equal(prompt.includes('agent-ready'), true)
 })
 
@@ -305,7 +314,7 @@ test('summarizePrChecks and normalizePullRequests classify CI and sort OPEN PRs 
   assert.equal(normalized[1].number, 10)
   assert.equal(normalized[1].ciStatus, 'passing')
 
-  const fetched = await fetchGithubPullRequests('/tmp/repo', async () => ({
+  const fetched = await fetchGithubPullRequests(join(tmpdir(), 'repo'), async () => ({
     stdout: JSON.stringify([
       {
         number: 15,
@@ -445,17 +454,18 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
     assert.ok(liteArgs.includes('--worker-mode'))
     assert.equal(liteArgs[liteArgs.indexOf('--worker-mode') + 1], 'lite')
 
+    const localLockPath = join(stateRoot, 'demo', '.git', 'autopilot-local-dev.lock.json')
     const localPrompt = buildLocalDevPrompt({
       repoPath: '/Users/demo/project',
       branch: 'main',
       title: '修复按钮对齐',
-      lockPath: '/tmp/demo/.git/autopilot-local-dev.lock.json'
+      lockPath: localLockPath
     })
     assert.ok(localPrompt.includes('单会话本地直改模式'))
     assert.ok(!localPrompt.includes('- 类型：'))
     assert.ok(localPrompt.includes('git pull --rebase origin main'))
     assert.ok(localPrompt.includes('git push origin main'))
-    assert.ok(localPrompt.includes('/tmp/demo/.git/autopilot-local-dev.lock.json'))
+    assert.ok(localPrompt.includes(localLockPath))
   } finally {
     rmSync(stateRoot, { recursive: true, force: true })
   }
@@ -643,7 +653,7 @@ test('buildSystemHealthAlerts flags gh auth failures and stalled autopilot polli
   assert.ok(stalledAlerts[0]?.reason.includes('#77'))
 })
 
-test('syncBundledSkillsAndCli installs all four skills and CLI links for native orca plugin install', () => {
+test('syncBundledSkillsAndCli installs all four skills and adds CLI links on POSIX', () => {
   const temp = mkdtempSync(join(tmpdir(), 'autopilot-sync-'))
   try {
     const fakeRepo = join(temp, 'installed-plugin')
@@ -665,10 +675,11 @@ test('syncBundledSkillsAndCli installs all four skills and CLI links for native 
 
     const first = syncBundledSkillsAndCli(fakeRepo, { homeDir: fakeHome })
     assert.equal(first.syncedSkillDirs.length, 2)
-    assert.equal(first.installedCliPaths.length, 2)
+    const expectCliLinks = process.platform !== 'win32'
+    assert.equal(first.installedCliPaths.length, expectCliLinks ? 2 : 0)
     assert.equal(existsSync(join(fakeHome, '.claude', 'skills', 'github-issue-handoff', 'SKILL.md')), true)
     assert.equal(existsSync(join(fakeHome, '.codex', 'skills', 'github-issue-autopilot', 'SKILL.md')), true)
-    assert.equal(existsSync(join(fakeHome, '.local', 'bin', 'orca-autopilot')), true)
+    assert.equal(existsSync(join(fakeHome, '.local', 'bin', 'orca-autopilot')), expectCliLinks)
 
     // Second call with same version is a fast no-op
     const second = syncBundledSkillsAndCli(fakeRepo, { homeDir: fakeHome })
