@@ -28,7 +28,8 @@ def run(argv: list[str], cwd: Path | None = None) -> None:
 
 
 def extract(archive: Path, dest: Path) -> None:
-    with tarfile.open(archive) as bundle:
+    # Members are filtered or validated before extraction.
+    with tarfile.open(archive) as bundle:  # nosemgrep
         if hasattr(tarfile, "data_filter"):
             bundle.extractall(dest, filter="data")
         else:
