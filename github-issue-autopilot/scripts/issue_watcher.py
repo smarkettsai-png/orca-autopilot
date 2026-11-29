@@ -1065,6 +1065,8 @@ class Ledger:
             for name in allowed:
                 parameters[name] = fields.get(name)
                 parameters[f"set_{name}"] = name in fields
+            # Static SQL with bound parameters.
+            # pi-lens-ignore: python-sql-injection
             cursor = self.connection.execute(
                 """UPDATE attempts SET status=:status,
                     pid=CASE WHEN :set_pid
@@ -1110,6 +1112,8 @@ class Ledger:
             )
             if not cursor.rowcount:
                 raise WatcherError("attempt not found")
+            # Static SQL with bound parameters.
+            # pi-lens-ignore: python-sql-injection
             self.connection.execute(
                 """UPDATE issues SET status=:status,
                     pid=CASE WHEN :set_pid
@@ -3059,6 +3063,8 @@ def run_pre_merge_commands(
 
 def repo_pr_url(slug: str, url: str) -> None:
     pattern = rf"https://github\.com/{re.escape(slug)}/pull/[0-9]+"
+    # The slug is escaped and the rest of the pattern is fixed.
+    # pi-lens-ignore: python-unsafe-regex
     if not re.fullmatch(pattern, url, re.I):
         raise WatcherError(f"PR URL does not belong to {slug}")
 
