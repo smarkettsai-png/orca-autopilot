@@ -57,7 +57,9 @@ def build(
         raise SystemExit("commit must be a full lowercase Git SHA")
     version = ".".join(match.groups())
     source_version = (
-        (ROOT / "github-issue-workflow-update" / "VERSION").read_text().strip()
+        (ROOT / "github-issue-workflow-update" / "VERSION")
+        .read_text(encoding="utf-8")
+        .strip()
     )
     if source_version != version:
         raise SystemExit(f"tag {tag} does not match updater VERSION {source_version}")
@@ -151,7 +153,8 @@ def build(
             tar.addfile(info, io.BytesIO(data))
     checksum = output / f"{archive.name}.sha256"
     checksum.write_text(
-        f"{hashlib.sha256(_read_release_file(archive)).hexdigest()}  {archive.name}\n"
+        f"{hashlib.sha256(_read_release_file(archive)).hexdigest()}  {archive.name}\n",
+        encoding="utf-8",
     )
     return archive, checksum
 

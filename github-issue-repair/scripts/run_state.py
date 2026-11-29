@@ -134,6 +134,8 @@ def git(repo: Path, *args: str) -> str:
         ["git", "-C", str(repo), *args],
         check=False,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )

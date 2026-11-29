@@ -242,3 +242,40 @@ class PortabilityScan(unittest.TestCase):
             self.assertRegex(repository, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
             self.assertNotEqual(repository.casefold(), UPSTREAM.casefold())
         self.assertEqual(source["signer_workflow"], ".github/workflows/release.yml")
+
+    def test_text_io_declares_encoding(self) -> None:
+        # Without encoding=, Windows reads text with the locale code page (e.g. cp950).
+        skipped = {"tests", "node_modules", ".archify", "dist"}
+        paths = [ROOT / "scripts" / "orca-autopilot"] + [
+            path for path in ROOT.rglob("*.py")
+            if not skipped & set(path.relative_to(ROOT).parts)
+        ]
+        findings = []
+        for path in paths:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                text_call = isinstance(func, ast.Attribute) and func.attr in {
+                    "read_text", "write_text"
+                }
+                builtin_open = isinstance(func, ast.Name) and func.id == "open"
+                # subprocess text mode decodes output with the locale code page too.
+                text_mode = any(
+                    k.arg in {"text", "universal_newlines"}
+                    and isinstance(k.value, ast.Constant) and k.value.value is True
+                    for k in node.keywords
+                )
+                if not (text_call or builtin_open or text_mode):
+                    continue
+                mode = node.args[1:2] + [
+                    k.value for k in node.keywords if k.arg == "mode"
+                ]
+                if builtin_open and any(
+                    isinstance(m, ast.Constant) and "b" in str(m.value) for m in mode
+                ):
+                    continue
+                if not any(k.arg == "encoding" for k in node.keywords):
+                    findings.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
+        self.assertFalse(findings, "\n" + "\n".join(findings))
