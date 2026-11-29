@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "issue-autopilot",
   "name": "Orca Autopilot",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Orca 的 GitHub Issue 自动驾驶插件：状态栏展示待处理徽标，点击或快捷键一键在终端打开纯 TUI 控制台。",
   "license": "MIT",
-  "repository": "https://github.com/Niall-Young/orca-autopilot",
+  "repository": "https://github.com/smarkettsai-png/orca-autopilot",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -14,6 +14,7 @@
   "pluginApi": 1,
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "terminal:read" },
     { "kind": "terminal:send" },

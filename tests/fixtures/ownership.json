@@ -1,0 +1,258 @@
+{
+  "U1": {
+    "owned_paths": [
+      {
+        "path": "github-issue-autopilot/scripts/autopilot_admin.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_autopilot_admin.py",
+        "new": false
+      },
+      {
+        "path": "github-issue-autopilot/SKILL.md",
+        "new": false
+      },
+      {
+        "path": "github-issue-autopilot/references/orca-automation.md",
+        "new": false
+      },
+      {
+        "path": "github-issue-autopilot/references/configuration.md",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_autopilot_admin.py",
+        "new": false
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U2": {
+    "owned_paths": [
+      {
+        "path": "github-issue-autopilot/scripts/issue_watcher.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_issue_watcher.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_watcher_relay.py",
+        "new": true
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_issue_watcher.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_watcher_relay.py",
+        "new": true
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U3": {
+    "owned_paths": [
+      {
+        "path": "github-issue-autopilot/scripts/issue_watcher.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_watcher_security.py",
+        "new": true
+      },
+      {
+        "path": "tests/test_issue_watcher.py",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_watcher_security.py",
+        "new": true
+      },
+      {
+        "path": "tests/test_issue_watcher.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_watcher_relay.py",
+        "new": true
+      }
+    ],
+    "base_ref": "C",
+    "dependency": "U2",
+    "merged": false
+  },
+  "U4": {
+    "owned_paths": [
+      {
+        "path": "github-issue-repair/scripts/run_state.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_run_state.py",
+        "new": false
+      },
+      {
+        "path": "github-issue-repair/SKILL.md",
+        "new": false
+      },
+      {
+        "path": "github-issue-repair/references/repair-contract.md",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_run_state.py",
+        "new": false
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U5a": {
+    "owned_paths": [
+      {
+        "path": "github-issue-workflow-update/scripts/update_workflow.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_workflow_update.py",
+        "new": false
+      },
+      {
+        "path": "github-issue-workflow-update/SKILL.md",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_workflow_update.py",
+        "new": false
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U5b": {
+    "owned_paths": [
+      {
+        "path": "scripts/orca-autopilot",
+        "new": false
+      },
+      {
+        "path": "scripts/build_release.py",
+        "new": false
+      },
+      {
+        "path": "tests/test_orca_autopilot_cli.py",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "tests/test_orca_autopilot_cli.py",
+        "new": false
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U7b": {
+    "owned_paths": [
+      {
+        "path": "orca-plugin/src/board-data.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/worker.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/board-data.test.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/worker.test.ts",
+        "new": true
+      },
+      {
+        "path": "orca-plugin/src/protocol.ts",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "orca-plugin/src/board-data.test.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/worker.test.ts",
+        "new": true
+      }
+    ],
+    "base_ref": "C",
+    "dependency": null,
+    "merged": false
+  },
+  "U7a": {
+    "owned_paths": [
+      {
+        "path": "orca-plugin/src/tui/orca-cli.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/app.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/attachments.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/tui.test.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/commands.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/input.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/render.ts",
+        "new": false
+      },
+      {
+        "path": "orca-plugin/src/tui/screen.ts",
+        "new": false
+      }
+    ],
+    "gate_test_files": [
+      {
+        "path": "orca-plugin/src/tui/tui.test.ts",
+        "new": false
+      }
+    ],
+    "base_ref": "C",
+    "dependency": "U7b",
+    "merged": false
+  }
+}

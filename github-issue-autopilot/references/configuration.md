@@ -18,19 +18,23 @@ Version 3 has this shape:
 ```json
 {
   "schema_version": 3,
-  "state_db": "/Users/me/.local/state/github-issue-autopilot/state.sqlite3",
+  "state_db": "/absolute/path/to/state.sqlite3",
   "poll_interval_seconds": 180,
   "lease_timeout_seconds": 3000,
   "worker_timeout_seconds": 2700,
   "heartbeat_timeout_seconds": 900,
   "max_attempts": 2,
   "max_concurrent_workers": 3,
+  "pre_merge": {
+    "allow_same_user_credentials": false
+  },
   "policy": {
     "scope_approval": "eligible-issue",
     "publication": "auto-merge",
     "merge_method": "squash",
     "pre_merge_commands": [],
     "require_ci": true,
+    "required_checks": [],
     "sync_local_branch": true,
     "max_conflict_resolutions": 2,
     "worker_mode": "standard",
@@ -46,10 +50,14 @@ Version 3 has this shape:
     }
   ],
   "orca": {
-    "cli": "/Users/me/.local/bin/orca",
+    "cli": "orca-ide",
     "default_agent": "codex",
     "allowed_agents": ["codex", "claude"],
     "setup": "run"
+  },
+  "automation": {
+    "id": "generated-by-orca",
+    "created_on": "server-hostname|linux"
   },
   "scheduler": {
     "backend": "orca-automation",
@@ -71,7 +79,7 @@ Version 3 has this shape:
 
 After a worker finishes self-testing and independent review and emits a verified `AUTOPILOT_RESULT`, `policy.publication` controls the handoff:
 
-- `auto-merge` (default): the coordinator runs any configured `policy.pre_merge_commands`, pushes the branch, opens a GitHub PR (`pr-open`), monitors GitHub PR status checks (`require_ci: true`) and mergeability, and automatically merges the PR (`merge_method`: `squash` / `merge` / `rebase`), closes the Issue, cleans up the worktree, deterministically fast-forwards the local base branch (`sync_local_branch: true`, 0 AI tokens; safely skips if dirty or diverged and catches up once clean), and marks the Issue `merged` (immediately unblocking dependent Issues). To prevent remote/local divergence while developing directly on the local base branch, auto-merge is automatically deferred (keeping the PR `pr-open`) whenever an active local direct-dev lock (`<git-common-dir>/autopilot-local-dev.lock.json`) exists or the local base branch is dirty or ahead of `origin`. When an open PR becomes `CONFLICTING`/`DIRTY`, the coordinator first tries a clean merge of the latest base branch in the existing worktree and otherwise automatically queues a bounded conflict-resolution worker (up to `policy.max_conflict_resolutions`, default `2`; `0` disables) that resolves conflicts, verifies tests, and updates the existing PR branch in place. CI failures or conflicts remaining after exhausting `max_conflict_resolutions` stop visibly at `needs-human` with a `.patch` archive instead of force-merging.
+- `auto-merge` (default): the coordinator runs explicitly opted-in `policy.pre_merge_commands`, pushes the branch, opens a GitHub PR (`pr-open`), monitors the required checks on the verified commit SHA (`require_ci: true`) and mergeability, and automatically merges the PR (`merge_method`: `squash` / `merge` / `rebase`), closes the Issue, cleans up the worktree, deterministically fast-forwards the local base branch (`sync_local_branch: true`, 0 AI tokens; safely skips if dirty or diverged and catches up once clean), and marks the Issue `merged` (immediately unblocking dependent Issues). To prevent remote/local divergence while developing directly on the local base branch, auto-merge is automatically deferred (keeping the PR `pr-open`) whenever an active local direct-dev lock (`<git-common-dir>/autopilot-local-dev.lock.json`) exists or the local base branch is dirty or ahead of `origin`. When an open PR becomes `CONFLICTING`/`DIRTY`, the coordinator first tries a clean merge of the latest base branch in the existing worktree and otherwise automatically queues a bounded conflict-resolution worker (up to `policy.max_conflict_resolutions`, default `2`; `0` disables) that resolves conflicts, verifies tests, and updates the existing PR branch in place. CI failures or conflicts remaining after exhausting `max_conflict_resolutions` stop visibly at `needs-human` with a `.patch` archive instead of force-merging.
 - `pr-only`: pushes the branch and opens the PR (`pr-open`), leaving merging to a human.
 - `never`: stops at local `ready-for-review` for manual `accept`.
 
@@ -89,6 +97,10 @@ Workers run in visible `new-child` worktrees under the configured Orca project. 
 Every attempt must receive a fresh Orca Task ID, Dispatch ID, worktree ID, and absolute worktree path that have never appeared in another historical attempt or Issue. The ledger rejects identity reuse before recording the new dispatch. An already-ledgered failed Issue may continue through the bounded automatic retry; an abandoned or unsatisfactory review result continues only through explicit `retry` (or finishes through `accept`). Standalone repairs, manual `git worktree` creation, shared worktrees, manual merges, and ledger backfills are not substitutes. Missing or malformed worker completion receipts are retryable failures; Orca identity conflicts, unverifiable success evidence, and explicit requests for judgment stop visibly at `needs-human` without a fallback.
 
 Successful worktrees remain `in-review` until explicit acceptance. Accepting requires a clean, explicitly named target branch, merges without pushing, and closes the exact configured GitHub Issue only after the merge succeeds. If a repair was merged manually and its worktree is gone, acceptance continues only when Git proves the recorded reviewed head is already an ancestor of the checked-out target. The command reads the Issue back as closed before recording acceptance or cleaning the worktree; a closure failure remains retryable. Retrying with `--discard-worktree` removes only the exact recorded Orca worktree after its Dispatch is no longer live. Automated publication remains fixed to `never`.
+
+`pre_merge.allow_same_user_credentials` 預設為 `false`。若設為 `true`，必須設定大於零的 `pre_merge.timeout_seconds`。設定在 `policy.pre_merge_commands` 的命令會在候選工作樹內以 watcher 的 OS 使用者及憑證執行，沒有隔離。命令失敗或逾時時會停止發佈。
+
+`policy.required_checks` 是 GitHub 檢查名稱的清單。`policy.require_ci: true` 時，所有指定檢查都必須在已驗證的 commit SHA 上成功。清單為空，或任一必要檢查尚未回報或完成時，PR 會保持等待。
 
 The scheduler fields are installer-owned safety settings. Pausing and resuming in Orca's GUI is supported; changing the trigger, provider, workspace, prompt, or precheck makes `doctor` report configuration drift. See [`orca-automation.md`](orca-automation.md) for migration, recovery, and pause behavior.
 

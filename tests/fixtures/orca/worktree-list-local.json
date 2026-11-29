@@ -1,0 +1,33 @@
+{
+  "id": "worktree-list-local-fixture",
+  "ok": true,
+  "result": {
+    "worktrees": [
+      {
+        "id": "repo-local::D:/orca-fixture/repo",
+        "repoId": "repo-local",
+        "path": "D:/orca-fixture/repo",
+        "hostId": "local",
+        "projectId": "project-repo-local",
+        "projectHostSetupId": "setup-repo-local",
+        "displayName": "repo",
+        "branch": "refs/heads/main",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "isBare": false,
+        "isMainWorktree": true
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": [],
+      "omittedHostSelectors": []
+    },
+    "totalCount": 1,
+    "truncated": false
+  },
+  "_meta": {
+    "runtimeId": "runtime-fixture-local"
+  }
+}

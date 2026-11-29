@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Install and operate one macOS Issue Autopilot loop for the current repository."""
+"""Install and operate the host-local Issue Autopilot loop for a repository."""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
-import plistlib
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import orca_platform
 
 AUTOMATION_TRIGGER = "*/3 * * * *"
 AUTOMATION_PRECHECK_TIMEOUT_SECONDS = 60
@@ -29,18 +33,52 @@ class AdminError(RuntimeError):
     pass
 
 
-def command(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    environment = os.environ.copy()
-    is_github = Path(argv[0]).name == "gh"
+class AutomationOwnershipError(AdminError):
+    pass
+
+
+class OrcaCommandError(AdminError):
+    def __init__(self, message: str, code: str | None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def command(
+    argv: list[str],
+    cwd: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 120,
+) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ if env is None else env)
+    is_github = Path(argv[0]).stem == "gh"
     if is_github:
         environment.setdefault("GODEBUG", "http2client=0")
-    attempts = 3 if is_github else 1
-    for attempt in range(attempts):
-        result = subprocess.run(argv, cwd=cwd, env=environment, check=False, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode == 0 or "EOF" not in result.stderr or attempt == attempts - 1:
-            return result
-    return result
+    try:
+        if is_github:
+            for _ in range(2):
+                result = subprocess.run(
+                    argv,
+                    cwd=cwd,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    encoding="utf-8",
+                    timeout=timeout,
+                )
+                if result.returncode == 0 or "EOF" not in result.stderr:
+                    return result
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            env=environment,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdminError(f"{argv[0]} timed out after {timeout} seconds") from exc
 
 
 def checked(argv: list[str], cwd: Path | None = None) -> str:
@@ -65,7 +103,9 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def repository_root(path: Path) -> Path:
-    root = Path(checked(["git", "-C", str(path), "rev-parse", "--show-toplevel"])).resolve()
+    root = Path(
+        checked(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
+    ).resolve()
     if root != path.resolve():
         raise AdminError("repo-path must be the Git worktree root")
     return root
@@ -77,8 +117,25 @@ def git_common_dir(repo: Path) -> Path:
 
 
 def repository_metadata(repo: Path) -> dict[str, Any]:
-    raw = checked(["gh", "repo", "view", "--json", "id,nameWithOwner,isArchived,hasIssuesEnabled"], repo)
-    value = json.loads(raw)
+    raw = checked(
+        [
+            "gh",
+            "repo",
+            "view",
+            "--json",
+            "id,nameWithOwner,isArchived,hasIssuesEnabled",
+        ],
+        repo,
+    )
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AdminError("GitHub CLI returned invalid repository JSON") from exc
+    if not isinstance(value, dict) or any(
+        not isinstance(value.get(key), str) or not value[key]
+        for key in ("id", "nameWithOwner")
+    ):
+        raise AdminError("GitHub CLI returned incomplete repository metadata")
     if value.get("isArchived") or not value.get("hasIssuesEnabled"):
         raise AdminError("repository is archived or Issues are disabled")
     return value
@@ -90,30 +147,25 @@ def stable_key(repository_id: str) -> str:
 
 def state_root() -> Path:
     override = os.environ.get("GITHUB_ISSUE_AUTOPILOT_STATE_ROOT")
-    return Path(override).expanduser().resolve() if override else Path.home() / ".local/state/github-issue-autopilot"
-
-
-def launch_agents_dir() -> Path:
-    override = os.environ.get("GITHUB_ISSUE_AUTOPILOT_LAUNCH_AGENTS")
-    return Path(override).expanduser().resolve() if override else Path.home() / "Library/LaunchAgents"
+    return (
+        Path(override).expanduser().resolve()
+        if override
+        else Path.home() / ".local/state/github-issue-autopilot"
+    )
 
 
 def build_paths(repository_id: str) -> dict[str, Path | str]:
     key = stable_key(repository_id)
     root = state_root() / key
-    label = f"com.niallyoung.github-issue-autopilot.{key}"
+    runtime = root / "runtime"
     return {
         "key": key,
         "root": root,
         "config": root / "autopilot.json",
         "database": root / "state.sqlite3",
-        "stdout": root / "launchd.stdout.log",
-        "stderr": root / "launchd.stderr.log",
-        "runtime_admin": root / "runtime" / "autopilot_admin.py",
-        "runtime_watcher": root / "runtime" / "issue_watcher.py",
-        "launch_label": label,
-        "plist": launch_agents_dir() / f"{label}.plist",
-        "legacy_plist_backup": root / "legacy-launchd.plist",
+        "runtime": runtime,
+        "runtime_admin": runtime / "autopilot_admin.py",
+        "runtime_watcher": runtime / "issue_watcher.py",
     }
 
 
@@ -157,11 +209,19 @@ def config_info(config_path: Path, config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def resolve_info(repo_path: Path | None = None, repository: str | None = None,
-                 repository_id: str | None = None) -> dict[str, Any]:
-    selected = sum(value is not None for value in (repo_path, repository, repository_id))
+def resolve_info(
+    repo_path: Path | None = None,
+    repository: str | None = None,
+    repository_id: str | None = None,
+) -> dict[str, Any]:
+    selected = sum(
+        value is not None for value in (repo_path, repository, repository_id)
+    )
     if selected > 1:
-        raise AdminError("select the installation by only one of repo-path, repository, or repository-id")
+        raise AdminError(
+            "select the installation by only one of repo-path, repository, "
+            "or repository-id"
+        )
     if selected == 0:
         repo_path = Path.cwd()
     if repo_path is not None:
@@ -184,80 +244,119 @@ def exact_git_root(path: Path) -> bool:
     if not path.is_dir():
         return False
     result = command(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
-    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == path.resolve()
+    return (
+        result.returncode == 0
+        and Path(result.stdout.strip()).resolve() == path.resolve()
+    )
 
 
 def ledger_summary(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"issues": 0, "unresolved": [], "artifact_blockers": []}
     try:
-        uri = f"file:{path}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True)
-        connection.row_factory = sqlite3.Row
-        issues = [dict(row) for row in connection.execute(
-            "SELECT node_id, issue_number, url, status, attempts FROM issues ORDER BY issue_number"
-        )]
-        unresolved_statuses = {
-            "queued", "claimed", "running", "retry-pending", "ready-for-review", "pr-open", "needs-human"
-        }
-        unresolved = [item for item in issues if item["status"] in unresolved_statuses]
-        artifact_blockers: list[dict[str, Any]] = []
-        for issue in issues:
-            if issue["status"] not in {"blocked", "failed"}:
-                continue
-            row = connection.execute(
-                "SELECT worktree_path FROM attempts WHERE node_id=? AND attempt_number=?",
-                (issue["node_id"], issue["attempts"]),
-            ).fetchone()
-            if row and row["worktree_path"] and Path(row["worktree_path"]).exists():
-                artifact_blockers.append(issue)
-        return {"issues": len(issues), "unresolved": unresolved,
-                "artifact_blockers": artifact_blockers}
+        with closing(
+            sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as connection:
+            connection.row_factory = sqlite3.Row
+            issues = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT node_id, issue_number, url, status, attempts "
+                    "FROM issues ORDER BY issue_number"
+                )
+            ]
+            unresolved_statuses = {
+                "queued",
+                "claimed",
+                "running",
+                "retry-pending",
+                "ready-for-review",
+                "pr-open",
+                "needs-human",
+            }
+            unresolved = [
+                item for item in issues if item["status"] in unresolved_statuses
+            ]
+            artifact_blockers: list[dict[str, Any]] = []
+            for issue in issues:
+                if issue["status"] not in {"blocked", "failed"}:
+                    continue
+                row = connection.execute(
+                    "SELECT worktree_path FROM attempts "
+                    "WHERE node_id=? AND attempt_number=?",
+                    (issue["node_id"], issue["attempts"]),
+                ).fetchone()
+                if row and row["worktree_path"] and Path(row["worktree_path"]).exists():
+                    artifact_blockers.append(issue)
+            return {
+                "issues": len(issues),
+                "unresolved": unresolved,
+                "artifact_blockers": artifact_blockers,
+            }
     except sqlite3.Error as exc:
         raise AdminError(f"cannot inspect Autopilot ledger: {exc}") from exc
-    finally:
-        if "connection" in locals():
-            connection.close()
 
 
-def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, label: str,
-                 paths: dict[str, Path | str], default_agent: str,
-                 allowed_agents: list[str], *,
-                 max_concurrent_workers: int = 3,
-                 max_attempts: int = 2,
-                 worker_timeout_seconds: int = 2700,
-                 heartbeat_timeout_seconds: int = 900,
-                 publication: str = "auto-merge",
-                 merge_method: str = "squash",
-                 pre_merge_commands: list[str] | None = None,
-                 require_ci: bool = True,
-                 sync_local_branch: bool = True,
-                 worker_mode: str = "standard") -> dict[str, Any]:
+def build_config(
+    repo: Path,
+    metadata: dict[str, Any],
+    login: str,
+    orca: str,
+    label: str,
+    paths: dict[str, Path | str],
+    default_agent: str,
+    allowed_agents: list[str],
+    *,
+    max_concurrent_workers: int = 3,
+    max_attempts: int = 2,
+    worker_timeout_seconds: int = 2700,
+    heartbeat_timeout_seconds: int = 900,
+    publication: str = "auto-merge",
+    merge_method: str = "squash",
+    pre_merge_commands: list[str] | None = None,
+    require_ci: bool = True,
+    sync_local_branch: bool = True,
+    worker_mode: str = "standard",
+) -> dict[str, Any]:
     return {
         "schema_version": 3,
         "state_db": str(paths["database"]),
         "poll_interval_seconds": 180,
         "lease_timeout_seconds": 3000,
-        "worker_timeout_seconds": max(1, int(worker_timeout_seconds)),
-        "heartbeat_timeout_seconds": max(0, int(heartbeat_timeout_seconds)),
-        "max_attempts": max(1, int(max_attempts)),
-        "max_concurrent_workers": max(1, min(3, int(max_concurrent_workers))),
+        "worker_timeout_seconds": max(1, worker_timeout_seconds),
+        "heartbeat_timeout_seconds": max(0, heartbeat_timeout_seconds),
+        "max_attempts": max(1, max_attempts),
+        "max_concurrent_workers": max(1, min(3, max_concurrent_workers)),
+        "pre_merge": {"allow_same_user_credentials": False},
         "policy": {
             "scope_approval": "eligible-issue",
             "publication": publication,
             "merge_method": merge_method,
             "pre_merge_commands": list(pre_merge_commands or []),
             "require_ci": bool(require_ci),
+            "required_checks": [],
             "sync_local_branch": bool(sync_local_branch),
-            "worker_mode": worker_mode if worker_mode in {"standard", "lite"} else "standard",
+            "worker_mode": worker_mode
+            if worker_mode in {"standard", "lite"}
+            else "standard",
             "max_risk": "medium",
         },
-        "repositories": [{
-            "repository": metadata["nameWithOwner"], "repository_id": metadata["id"],
-            "repo_path": str(repo), "author": login, "labels": [label],
-        }],
-        "orca": {"cli": orca, "default_agent": default_agent,
-                 "allowed_agents": allowed_agents, "setup": "run"},
+        "repositories": [
+            {
+                "repository": metadata["nameWithOwner"],
+                "repository_id": metadata["id"],
+                "repo_path": str(repo),
+                "author": login,
+                "labels": [label],
+            }
+        ],
+        "orca": {
+            "cli": orca,
+            "default_agent": default_agent,
+            "allowed_agents": allowed_agents,
+            "setup": "run",
+        },
+        "automation": {"id": None, "created_on": orca_platform.host_identity()},
         "scheduler": {
             "backend": "orca-automation",
             "automation_id": None,
@@ -272,34 +371,74 @@ def build_config(repo: Path, metadata: dict[str, Any], login: str, orca: str, la
     }
 
 
-def build_plist(paths: dict[str, Path | str], config_path: Path) -> bytes:
-    value = {
-        "Label": paths["launch_label"],
-        "ProgramArguments": [sys.executable, str(paths["runtime_admin"]), "ensure",
-                             "--config", str(config_path)],
-        "RunAtLoad": True,
-        "StartInterval": 180,
-        "StandardOutPath": str(paths["stdout"]),
-        "StandardErrorPath": str(paths["stderr"]),
-    }
-    return plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=False)
+def orca_json(orca: str | None, *args: str) -> dict[str, Any]:
+    cli = orca_platform.resolve_orca_cli(orca)
+    style = "windows" if orca_platform.IS_WINDOWS else "posix"
+    target = orca_platform.OrcaTarget(cli, style)
+    result = command(target.argv(*args), env=target.env(os.environ))
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        if value.get("ok") is False:
+            error = value.get("error")
+            if isinstance(error, dict):
+                raise OrcaCommandError(
+                    error.get("message") or "Orca command failed", error.get("code")
+                )
+            raise OrcaCommandError("Orca command failed", None)
+        if result.returncode == 0:
+            return value
+    raise AdminError(
+        result.stderr.strip() or f"Orca returned no successful JSON response: {cli}"
+    )
 
 
-def orca_json(orca: str, *args: str) -> dict[str, Any]:
-    raw = checked([orca, *args, "--json"])
-    value = json.loads(raw)
-    if value.get("ok") is False:
-        raise AdminError((value.get("error") or {}).get("message") or "Orca command failed")
-    return value
+def configured_orca(config: dict[str, Any]) -> str | None:
+    cli = config.get("orca", {}).get("cli")
+    return cli if isinstance(cli, str) and cli else None
+
+
+def check_automation_host(config: dict[str, Any]) -> None:
+    automation = config.get("automation")
+    created_on = automation.get("created_on") if isinstance(automation, dict) else None
+    if not isinstance(created_on, str) or not created_on:
+        raise AutomationOwnershipError(
+            "Orca Automation has no creating host. Reinstall on its execution host."
+        )
+    current = orca_platform.host_identity()
+    if current != created_on:
+        raise AutomationOwnershipError(
+            f"Orca Automation was created on {created_on}; run there "
+            f"(current host: {current})"
+        )
+
+
+def configured_automation_id(config: dict[str, Any]) -> str:
+    check_automation_host(config)
+    identifier = config["automation"].get("id")
+    if not isinstance(identifier, str) or not identifier:
+        raise AdminError("Orca Automation ID is missing")
+    return identifier
 
 
 def scheduler_command(config_path: Path, operation: str) -> str:
     runtime_admin = config_path.parent / "runtime" / "autopilot_admin.py"
-    return shlex.join([sys.executable, str(runtime_admin), operation, "--config", str(config_path)])
+    return orca_platform.scheduled_command(
+        [
+            sys.executable,
+            str(runtime_admin),
+            operation,
+            "--config",
+            str(config_path),
+        ]
+    )
 
 
-def expected_automation(config: dict[str, Any], config_path: Path,
-                        enabled: bool) -> dict[str, Any]:
+def expected_automation(
+    config: dict[str, Any], config_path: Path, enabled: bool
+) -> dict[str, Any]:
     scheduler = config["scheduler"]
     repository = config["repositories"][0]
     ensure = scheduler_command(config_path, "ensure")
@@ -308,7 +447,8 @@ def expected_automation(config: dict[str, Any], config_path: Path,
         "trigger": scheduler["trigger"],
         "prompt": (
             "Run the following command exactly once and return its JSON result. "
-            "Do not inspect Issues, modify repository files, or perform repair work in this session.\n\n"
+            "Do not inspect Issues, modify repository files, or perform repair work "
+            "in this session.\n\n"
             f"{ensure}"
         ),
         "provider": scheduler["provider"],
@@ -322,24 +462,34 @@ def expected_automation(config: dict[str, Any], config_path: Path,
     }
 
 
-def automation_arguments(config: dict[str, Any], config_path: Path,
-                         enabled: bool) -> list[str]:
+def automation_arguments(
+    config: dict[str, Any], config_path: Path, enabled: bool
+) -> list[str]:
     expected = expected_automation(config, config_path, enabled)
     return automation_spec_arguments(expected)
 
 
 def automation_spec_arguments(expected: dict[str, Any]) -> list[str]:
     return [
-        "--name", expected["name"],
-        "--trigger", expected["trigger"],
-        "--prompt", expected["prompt"],
-        "--provider", expected["provider"],
-        "--precheck", expected["precheck"],
-        "--precheck-timeout", str(expected["precheck_timeout_seconds"]),
-        "--workspace", expected["workspace"],
-        "--workspace-mode", expected["workspace_mode"],
-        "--fresh-session",
-        "--missed-run-grace-minutes", str(expected["missed_run_grace_minutes"]),
+        "--name",
+        expected["name"],
+        "--trigger",
+        expected["trigger"],
+        "--prompt",
+        expected["prompt"],
+        "--provider",
+        expected["provider"],
+        "--precheck",
+        expected["precheck"],
+        "--precheck-timeout",
+        str(expected["precheck_timeout_seconds"]),
+        "--workspace",
+        expected["workspace"],
+        "--workspace-mode",
+        expected["workspace_mode"],
+        "--reuse-session" if expected["session_mode"] == "reuse" else "--fresh-session",
+        "--missed-run-grace-minutes",
+        str(expected["missed_run_grace_minutes"]),
         "--enabled" if expected["enabled"] else "--disabled",
     ]
 
@@ -373,7 +523,7 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
     workspace = first_value(automation, "workspace", "workspaceSelector")
     if isinstance(workspace, dict):
         workspace = first_value(workspace, "selector", "id", "path")
-        if isinstance(workspace, str) and workspace.startswith("/"):
+        if isinstance(workspace, str) and Path(workspace).is_absolute():
             workspace = f"path:{workspace}"
     if workspace is None:
         run_context = automation.get("runContext")
@@ -388,7 +538,9 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
         "name": first_value(automation, "name"),
         "trigger": schedule,
         "prompt": first_value(automation, "prompt"),
-        "provider": first_value(automation, "provider", "providerId", "agent", "agentId"),
+        "provider": first_value(
+            automation, "provider", "providerId", "agent", "agentId"
+        ),
         "precheck": (
             automation.get("precheck", {}).get("command")
             if isinstance(automation.get("precheck"), dict)
@@ -397,8 +549,12 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
         "precheck_timeout_seconds": (
             automation.get("precheck", {}).get("timeoutSeconds")
             if isinstance(automation.get("precheck"), dict)
-            else first_value(automation, "precheck_timeout_seconds", "precheckTimeoutSeconds",
-                             "precheckTimeout")
+            else first_value(
+                automation,
+                "precheck_timeout_seconds",
+                "precheckTimeoutSeconds",
+                "precheckTimeout",
+            )
         ),
         "workspace": workspace,
         "workspace_mode": first_value(automation, "workspace_mode", "workspaceMode"),
@@ -412,12 +568,9 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
 
 def scheduler_health(config_path: Path) -> dict[str, Any]:
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        scheduler = config.get("scheduler", {})
-        identifier = scheduler.get("automation_id")
-        if scheduler.get("backend") != "orca-automation" or not identifier:
-            raise AdminError("Orca Automation scheduler is not configured")
-        response = orca_json(config["orca"]["cli"], "automations", "show", identifier)
+        config = read_config(config_path)
+        identifier = configured_automation_id(config)
+        response = orca_json(configured_orca(config), "automations", "show", identifier)
         actual = normalized_automation(response)
         expected = expected_automation(config, config_path, enabled=True)
         configuration_keys = set(expected) - {"enabled"}
@@ -427,13 +580,25 @@ def scheduler_health(config_path: Path) -> dict[str, Any]:
             errors.append("Orca Automation is paused")
         if not matches:
             errors.append("Orca Automation does not match the installed configuration")
-        return {"ok": bool(actual["enabled"] and matches), "backend": "orca-automation",
-                "automation_id": identifier, "exists": True, "enabled": actual["enabled"],
-                "configuration_matches": matches, "errors": errors}
+        return {
+            "ok": bool(actual["enabled"] and matches),
+            "backend": "orca-automation",
+            "automation_id": identifier,
+            "exists": True,
+            "enabled": actual["enabled"],
+            "configuration_matches": matches,
+            "errors": errors,
+        }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
-        return {"ok": False, "backend": "orca-automation", "automation_id": None,
-                "exists": False, "enabled": False, "configuration_matches": False,
-                "errors": [str(exc)]}
+        return {
+            "ok": False,
+            "backend": "orca-automation",
+            "automation_id": None,
+            "exists": False,
+            "enabled": False,
+            "configuration_matches": False,
+            "errors": [str(exc)],
+        }
 
 
 def workspace_error(config: dict[str, Any]) -> str | None:
@@ -443,149 +608,271 @@ def workspace_error(config: dict[str, Any]) -> str | None:
         return "repository path is missing"
     if not exact_git_root(path):
         return "repository path is not the configured Git root"
-    status = orca_json(config["orca"]["cli"], "status")
+    status = orca_json(configured_orca(config), "status")
     if status.get("result", {}).get("runtime", {}).get("state") != "ready":
         raise AdminError("Orca runtime is not ready")
     try:
-        orca_json(config["orca"]["cli"], "repo", "show", "--repo", f"path:{path}")
-    except AdminError:
+        orca_json(configured_orca(config), "repo", "show", "--repo", f"path:{path}")
+    except OrcaCommandError as exc:
+        if exc.code != "not_found":
+            raise
         return "repository is no longer registered in Orca"
     return None
 
 
 def pause_missing_workspace(config: dict[str, Any], reason: str) -> dict[str, Any]:
-    scheduler = config.get("scheduler", {})
-    identifier = scheduler.get("automation_id")
-    if not identifier:
-        raise AdminError("Orca Automation ID is missing")
-    orca_json(config["orca"]["cli"], "automations", "edit", identifier, "--disabled")
+    identifier = configured_automation_id(config)
+    orca_json(configured_orca(config), "automations", "edit", identifier, "--disabled")
     try:
         close_coordinators(config)
     except AdminError:
         pass
-    return {"status": "paused-missing-workspace", "run_automation": False,
-            "automation_id": identifier, "reason": reason, "state_preserved": True}
+    return {
+        "status": "paused-missing-workspace",
+        "run_automation": False,
+        "automation_id": identifier,
+        "reason": reason,
+        "state_preserved": True,
+    }
 
 
 def automation_precheck(config_path: Path) -> dict[str, Any]:
     try:
         config = read_config(config_path)
-        orca = config["orca"]["cli"]
+        check_automation_host(config)
+        orca = configured_orca(config)
         repository = config["repositories"][0]
         missing = workspace_error(config)
         if missing:
             try:
                 return pause_missing_workspace(config, missing)
             except AdminError as exc:
-                return {"status": "pause-failed-missing-workspace", "run_automation": False,
-                        "reason": missing, "error": str(exc), "state_preserved": True}
-        terminals = orca_json(orca, "terminal", "list", "--worktree",
-                              f"path:{repository['repo_path']}")
-        connected = [item for item in terminals.get("result", {}).get("terminals", [])
-                     if item.get("title") == COORDINATOR_TITLE and item.get("connected")]
+                return {
+                    "status": "pause-failed-missing-workspace",
+                    "run_automation": False,
+                    "reason": missing,
+                    "error": str(exc),
+                    "state_preserved": True,
+                }
+        terminals = orca_json(
+            orca, "terminal", "list", "--worktree", f"path:{repository['repo_path']}"
+        )
+        connected = [
+            item
+            for item in terminals.get("result", {}).get("terminals", [])
+            if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+        ]
         if len(connected) == 1:
-            return {"status": "healthy", "run_automation": False,
-                    "terminal": connected[0].get("handle")}
-        return {"status": "needs-recovery", "run_automation": True,
-                "connected_coordinators": len(connected)}
+            return {
+                "status": "healthy",
+                "run_automation": False,
+                "terminal": connected[0].get("handle"),
+            }
+        return {
+            "status": "needs-recovery",
+            "run_automation": True,
+            "connected_coordinators": len(connected),
+        }
+    except AutomationOwnershipError as exc:
+        return {
+            "status": "wrong-automation-host",
+            "run_automation": False,
+            "error": str(exc),
+        }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
         return {"status": "needs-recovery", "run_automation": True, "error": str(exc)}
 
 
-def ensure_coordinator(config_path: Path) -> dict[str, Any]:
+def ensure_coordinator(
+    config_path: Path,
+    *,
+    pause_missing: bool = True,
+) -> dict[str, Any]:
     config = read_config(config_path)
+    check_automation_host(config)
     missing = workspace_error(config)
     if missing:
-        return pause_missing_workspace(config, missing)
-    orca = config["orca"]["cli"]
+        if pause_missing:
+            return pause_missing_workspace(config, missing)
+        raise AdminError(missing)
+    orca = configured_orca(config)
+    if config["automation"].get("id") is None:
+        ensure_automation(config, config_path)
     status = orca_json(orca, "status")
     if status.get("result", {}).get("runtime", {}).get("state") != "ready":
         raise AdminError("Orca runtime is not ready")
     repository = config["repositories"][0]
     worktree = f"path:{repository['repo_path']}"
     terminals = orca_json(orca, "terminal", "list", "--worktree", worktree)
-    existing = [item for item in terminals.get("result", {}).get("terminals", [])
-                if item.get("title") == COORDINATOR_TITLE and item.get("connected")]
+    existing = [
+        item
+        for item in terminals.get("result", {}).get("terminals", [])
+        if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+    ]
     if len(existing) == 1:
         return {"status": "running", "terminal": existing[0].get("handle")}
     for item in existing:
         if item.get("handle"):
             orca_json(orca, "terminal", "close", "--terminal", item["handle"])
-    paths = build_paths(repository["repository_id"])
-    argv = [sys.executable, str(paths["runtime_watcher"]), "run", "--config", str(config_path)]
-    created = orca_json(orca, "terminal", "create", "--worktree", worktree,
-                        "--title", COORDINATOR_TITLE, "--command", f"exec {shlex.join(argv)}")
+    watcher = config_path.parent / "runtime" / "issue_watcher.py"
+    argv = [sys.executable, str(watcher), "run", "--config", str(config_path)]
+    launch = (
+        orca_platform.scheduled_command(argv)
+        if orca_platform.IS_WINDOWS
+        else f"exec {shlex.join(argv)}"
+    )
+    created = orca_json(
+        orca,
+        "terminal",
+        "create",
+        "--worktree",
+        worktree,
+        "--title",
+        COORDINATOR_TITLE,
+        "--command",
+        launch,
+    )
     terminal = created.get("result", {}).get("terminal", created.get("result", {}))
     return {"status": "started", "terminal": terminal.get("handle")}
 
 
 def ensure_label(repository: str, label: str) -> bool:
-    raw = checked(["gh", "label", "list", "--repo", repository, "--limit", "1000", "--json", "name"])
-    if any(item.get("name") == label for item in json.loads(raw)):
+    raw = checked(
+        [
+            "gh",
+            "label",
+            "list",
+            "--repo",
+            repository,
+            "--limit",
+            "1000",
+            "--json",
+            "name",
+        ]
+    )
+    try:
+        labels = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AdminError("GitHub CLI returned invalid label JSON") from exc
+    if not isinstance(labels, list):
+        raise AdminError("GitHub CLI did not return a list of labels")
+    if any(isinstance(item, dict) and item.get("name") == label for item in labels):
         return False
-    checked(["gh", "label", "create", label, "--repo", repository, "--color", "0E8A16",
-             "--description", "Ready for local GitHub Issue Autopilot"])
+    checked(
+        [
+            "gh",
+            "label",
+            "create",
+            label,
+            "--repo",
+            repository,
+            "--color",
+            "0E8A16",
+            "--description",
+            "Ready for local GitHub Issue Autopilot",
+        ]
+    )
     return True
 
 
-def list_automations(orca: str) -> list[dict[str, Any]]:
+def list_automations(orca: str | None) -> list[dict[str, Any]]:
     response = orca_json(orca, "automations", "list")
     result = response.get("result", {})
     items = result.get("automations", []) if isinstance(result, dict) else []
     return [item for item in items if isinstance(item, dict)]
 
 
-def configure_automation(config: dict[str, Any], config_path: Path,
-                         enabled: bool) -> tuple[str, bool, dict[str, Any] | None]:
-    orca = config["orca"]["cli"]
-    scheduler = config["scheduler"]
-    identifier = scheduler.get("automation_id")
-    created = False
-    previous: dict[str, Any] | None = None
-    if identifier:
+def existing_automation(
+    config: dict[str, Any],
+    previous_config: dict[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    orca = configured_orca(config)
+    if previous_config.get("automation"):
+        identifier = configured_automation_id(previous_config)
         try:
-            previous = normalized_automation(
+            return identifier, normalized_automation(
                 orca_json(orca, "automations", "show", identifier)
             )
-        except AdminError:
-            identifier = None
-    if not identifier:
-        matches = [item for item in list_automations(orca)
-                   if item.get("name") == scheduler["name"]]
-        if len(matches) > 1:
-            raise AdminError("multiple Orca Automations use the repository scheduler name")
-        if matches:
-            identifier = matches[0].get("id") or matches[0].get("automationId")
-            if identifier:
-                previous = normalized_automation(
-                    orca_json(orca, "automations", "show", identifier)
-                )
-        else:
-            response = orca_json(orca, "automations", "create",
-                                 *automation_arguments(config, config_path, enabled=False))
-            identifier = automation_id(response)
-            created = True
-            if not identifier:
-                matches = [item for item in list_automations(orca)
-                           if item.get("name") == scheduler["name"]]
-                if len(matches) == 1:
-                    identifier = matches[0].get("id") or matches[0].get("automationId")
-    if not isinstance(identifier, str) or not identifier:
+        except OrcaCommandError as exc:
+            if exc.code != "not_found":
+                raise
+    old_id = previous_config.get("scheduler", {}).get("automation_id")
+    name = config["scheduler"]["name"]
+    for item in list_automations(orca):
+        if item.get("name") == name or (old_id and automation_id(item) == old_id):
+            raise AdminError(
+                "A local Automation already exists without a verified "
+                "installation identity. "
+                "Remove it in Orca on its execution host, then run install again."
+            )
+    return None, None
+
+
+def create_automation(config: dict[str, Any], config_path: Path) -> str:
+    check_automation_host(config)
+    orca = configured_orca(config)
+    response = orca_json(
+        orca,
+        "automations",
+        "create",
+        *automation_arguments(config, config_path, enabled=False),
+    )
+    identifier = automation_id(response)
+    if identifier is None:
+        matches = [
+            item
+            for item in list_automations(orca)
+            if item.get("name") == config["scheduler"]["name"]
+        ]
+        if len(matches) == 1:
+            identifier = automation_id(matches[0])
+    if identifier is None:
         raise AdminError("Orca did not return a unique Automation ID")
-    scheduler["automation_id"] = identifier
-    atomic_write(config_path, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode())
-    orca_json(orca, "automations", "edit", identifier,
-              *automation_arguments(config, config_path, enabled=enabled))
-    return identifier, created, previous
+    return identifier
+
+
+def record_automation(config: dict[str, Any], identifier: str) -> None:
+    config["automation"] = {
+        "id": identifier,
+        "created_on": orca_platform.host_identity(),
+    }
+    # The watcher and board still consume this schema-v3 field.
+    config["scheduler"]["automation_id"] = identifier
+
+
+def ensure_automation(config: dict[str, Any], config_path: Path) -> None:
+    if config["scheduler"].get("automation_id") is not None:
+        raise AdminError("Orca Automation identity is incomplete. Run install again.")
+    existing_automation(config, {})
+    args = automation_arguments(config, config_path, enabled=True)
+    original = config_path.read_bytes()
+    identifier = create_automation(config, config_path)
+    orca = configured_orca(config)
+    try:
+        record_automation(config, identifier)
+        atomic_write(
+            config_path,
+            (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),
+        )
+        orca_json(orca, "automations", "edit", identifier, *args)
+    except (AdminError, OSError, ValueError, KeyError):
+        try:
+            orca_json(orca, "automations", "remove", configured_automation_id(config))
+        finally:
+            atomic_write(config_path, original)
+        raise
 
 
 def close_coordinators(config: dict[str, Any]) -> int:
-    orca = config["orca"]["cli"]
-    repository = config["repositories"][0]
+    orca = configured_orca(config)
+    path = Path(config["repositories"][0]["repo_path"])
+    if not path.is_dir():
+        return 0
     try:
-        terminals = orca_json(orca, "terminal", "list", "--worktree",
-                              f"path:{repository['repo_path']}")
-    except AdminError:
+        terminals = orca_json(orca, "terminal", "list", "--worktree", f"path:{path}")
+    except OrcaCommandError as exc:
+        if exc.code != "not_found":
+            raise
         return 0
     closed = 0
     for item in terminals.get("result", {}).get("terminals", []):
@@ -593,25 +880,6 @@ def close_coordinators(config: dict[str, Any]) -> int:
             orca_json(orca, "terminal", "close", "--terminal", item["handle"])
             closed += 1
     return closed
-
-
-def disable_legacy_launch_agent(paths: dict[str, Path | str]) -> dict[str, Any]:
-    plist_path = Path(paths["plist"])
-    backup_path = Path(paths["legacy_plist_backup"])
-    domain = f"gui/{os.getuid()}"
-    loaded = command(["launchctl", "print", f"{domain}/{paths['launch_label']}"]).returncode == 0
-    if loaded:
-        stopped = command(["launchctl", "bootout", domain, str(plist_path)])
-        if stopped.returncode and command(
-            ["launchctl", "print", f"{domain}/{paths['launch_label']}"]
-        ).returncode == 0:
-            raise AdminError(stopped.stderr.strip() or "failed to stop legacy LaunchAgent")
-    if plist_path.exists():
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        if backup_path.exists():
-            backup_path.unlink()
-        os.replace(plist_path, backup_path)
-    return {"was_loaded": loaded, "backup": str(backup_path) if backup_path.exists() else None}
 
 
 def file_snapshot(paths: list[Path]) -> dict[Path, bytes | None]:
@@ -627,147 +895,264 @@ def restore_files(snapshot: dict[Path, bytes | None]) -> None:
             atomic_write(path, data)
 
 
-def runtime_refresh_plan() -> list[dict[str, Any]]:
-    source_admin = Path(__file__).resolve()
-    source_watcher = source_admin.with_name("issue_watcher.py")
-    if not source_admin.is_file() or not source_watcher.is_file():
-        raise AdminError("Autopilot runtime sources are incomplete")
-    plans: list[dict[str, Any]] = []
+def populate_runtime(destination: Path) -> None:
+    source = Path(__file__).resolve().parent
+    for name in orca_platform.RUNTIME_FILES:
+        atomic_write(destination / name, (source / name).read_bytes())
+
+
+@dataclass
+class RuntimeSwap:
+    target: Path
+    staged: bool = False
+    backed_up: bool = False
+    installed: bool = False
+
+    @property
+    def staging(self) -> Path:
+        return self.target.with_name(f"{self.target.name}.new-{os.getpid()}")
+
+    @property
+    def backup(self) -> Path:
+        return self.target.with_name(f"{self.target.name}.old-{os.getpid()}")
+
+    def stage(self) -> None:
+        if self.backup.exists() or self.backup.is_symlink():
+            raise AdminError(f"preserved runtime backup exists: {self.backup}")
+        self.staging.mkdir()
+        self.staged = True
+        populate_runtime(self.staging)
+
+    def swap(self) -> None:
+        if self.target.exists():
+            self.target.rename(self.backup)
+            self.backed_up = True
+        self.staging.rename(self.target)
+        self.staged = False
+        self.installed = True
+
+    def restore(self) -> None:
+        try:
+            if self.installed:
+                self.target.rename(self.staging)
+                self.staged = True
+                self.installed = False
+            if self.backed_up:
+                self.backup.rename(self.target)
+                self.backed_up = False
+        except OSError as exc:
+            detail = (
+                f"; previous runtime kept at {self.backup}" if self.backed_up else ""
+            )
+            raise AdminError(
+                f"cannot restore runtime {self.target}: {exc}{detail}"
+            ) from exc
+
+    def discard_staging(self) -> None:
+        if self.staged:
+            remove_temporary_runtime(self.staging)
+
+    def discard_backup(self) -> None:
+        if self.backed_up:
+            remove_temporary_runtime(self.backup)
+
+
+def remove_temporary_runtime(path: Path) -> None:
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        raise AdminError(f"cannot remove temporary runtime {path}: {exc}") from exc
+
+
+@dataclass
+class RuntimeRefresh:
+    path: Path
+    config: dict[str, Any]
+    repository: str
+    previous_args: list[str]
+    expected: dict[str, Any]
+    runtime: RuntimeSwap
+
+    def call(self, action: str, *args: str) -> dict[str, Any]:
+        identifier = configured_automation_id(self.config)
+        return orca_json(
+            configured_orca(self.config), "automations", action, identifier, *args
+        )
+
+
+def runtime_refresh_plan() -> list[RuntimeRefresh]:
+    plans: list[RuntimeRefresh] = []
     for config_path, config in installed_configs():
         if config.get("schema_version") != 3:
             raise AdminError(f"unsupported Autopilot schema at {config_path}")
+        identifier = configured_automation_id(config)
         repository = config["repositories"][0]
         repository_id = repository.get("repository_id")
-        scheduler = config.get("scheduler", {})
-        identifier = scheduler.get("automation_id")
-        if scheduler.get("backend") != "orca-automation" or not identifier:
-            raise AdminError(f"Autopilot Automation identity is missing at {config_path}")
         if not isinstance(repository_id, str) or not repository_id:
-            raise AdminError(f"Autopilot repository identity is missing at {config_path}")
+            raise AdminError(
+                f"Autopilot repository identity is missing at {config_path}"
+            )
         paths = build_paths(repository_id)
-        expected_config = Path(paths["config"]).resolve()
-        if config_path.resolve() != expected_config:
-            raise AdminError(f"Autopilot configuration is outside managed state: {config_path}")
+        if config_path.resolve() != Path(paths["config"]).resolve():
+            raise AdminError(
+                f"Autopilot configuration is outside managed state: {config_path}"
+            )
         previous = normalized_automation(
-            orca_json(config["orca"]["cli"], "automations", "show", identifier)
+            orca_json(
+                configured_orca(config),
+                "automations",
+                "show",
+                identifier,
+            )
         )
         if not previous.get("name"):
-            raise AdminError(f"Autopilot Automation cannot be read back at {config_path}")
-        runtime_paths = [Path(paths["runtime_admin"]), Path(paths["runtime_watcher"])]
-        plans.append({
-            "config_path": config_path,
-            "config": config,
-            "repository": repository.get("repository"),
-            "automation_id": identifier,
-            "enabled": bool(previous.get("enabled")),
-            "previous_automation": previous,
-            "runtime_paths": runtime_paths,
-            "runtime_snapshot": file_snapshot(runtime_paths),
-            "source_admin": source_admin,
-            "source_watcher": source_watcher,
-        })
+            raise AdminError(
+                f"Autopilot Automation cannot be read back at {config_path}"
+            )
+        expected = expected_automation(config, config_path, bool(previous["enabled"]))
+        plans.append(
+            RuntimeRefresh(
+                config_path,
+                config,
+                repository["repository"],
+                automation_spec_arguments(previous),
+                expected,
+                RuntimeSwap(Path(paths["runtime"])),
+            )
+        )
     return plans
 
 
-def runtime_matches_source(plan: dict[str, Any]) -> bool:
-    admin, watcher = plan["runtime_paths"]
-    return (admin.is_file() and watcher.is_file()
-            and admin.read_bytes() == plan["source_admin"].read_bytes()
-            and watcher.read_bytes() == plan["source_watcher"].read_bytes())
+def runtime_matches_source(runtime: Path) -> bool:
+    source = Path(__file__).resolve().parent
+    return all(
+        (runtime / name).is_file()
+        and (runtime / name).read_bytes() == (source / name).read_bytes()
+        for name in orca_platform.RUNTIME_FILES
+    )
 
 
 def refresh_runtimes(dry_run: bool = False) -> dict[str, Any]:
     plans = runtime_refresh_plan()
+    repositories = [plan.repository for plan in plans]
     if dry_run:
-        return {"status": "ready", "dry_run": True, "installations": len(plans),
-                "repositories": [plan["repository"] for plan in plans]}
-    touched: list[dict[str, Any]] = []
+        return {
+            "status": "ready",
+            "dry_run": True,
+            "installations": len(plans),
+            "repositories": repositories,
+        }
+    touched: list[RuntimeRefresh] = []
     try:
         for plan in plans:
+            plan.runtime.stage()
+        for plan in plans:
             touched.append(plan)
-            config = plan["config"]
-            orca_json(config["orca"]["cli"], "automations", "edit",
-                      plan["automation_id"], "--disabled")
-            close_coordinators(config)
+            plan.call("edit", "--disabled")
+            close_coordinators(plan.config)
         for plan in plans:
-            admin, watcher = plan["runtime_paths"]
-            atomic_write(admin, plan["source_admin"].read_bytes())
-            atomic_write(watcher, plan["source_watcher"].read_bytes())
-            config = plan["config"]
-            orca_json(config["orca"]["cli"], "automations", "edit",
-                      plan["automation_id"],
-                      *automation_arguments(config, plan["config_path"], plan["enabled"]))
-            if plan["enabled"]:
-                coordinator = ensure_coordinator(plan["config_path"])
+            plan.runtime.swap()
+        for plan in plans:
+            plan.call("edit", *automation_spec_arguments(plan.expected))
+            if plan.expected["enabled"]:
+                coordinator = ensure_coordinator(plan.path)
                 if coordinator.get("status") not in {"started", "running"}:
-                    raise AdminError(f"Autopilot coordinator did not restart for {plan['repository']}")
+                    raise AdminError(
+                        f"Autopilot coordinator did not restart for {plan.repository}"
+                    )
         for plan in plans:
-            config = plan["config"]
-            actual = normalized_automation(
-                orca_json(config["orca"]["cli"], "automations", "show",
-                          plan["automation_id"])
-            )
-            expected = expected_automation(config, plan["config_path"], plan["enabled"])
-            if actual != expected or not runtime_matches_source(plan):
-                raise AdminError(f"Autopilot runtime verification failed for {plan['repository']}")
-    except (AdminError, OSError, KeyError) as exc:
+            actual = normalized_automation(plan.call("show"))
+            if actual != plan.expected or not runtime_matches_source(
+                plan.runtime.target
+            ):
+                raise AdminError(
+                    f"Autopilot runtime verification failed for {plan.repository}"
+                )
+    except (AdminError, OSError, ValueError, KeyError) as exc:
         rollback_errors: list[str] = []
-        for plan in reversed(touched):
+
+        def rollback(action: Callable[[], object]) -> None:
             try:
-                config = plan["config"]
-                close_coordinators(config)
-                restore_files(plan["runtime_snapshot"])
-                orca_json(config["orca"]["cli"], "automations", "edit",
-                          plan["automation_id"],
-                          *automation_spec_arguments(plan["previous_automation"]))
-                if plan["enabled"]:
-                    ensure_coordinator(plan["config_path"])
-            except (AdminError, OSError, KeyError) as rollback_exc:
-                rollback_errors.append(f"{plan['repository']}: {rollback_exc}")
-        suffix = f"; rollback errors: {'; '.join(rollback_errors)}" if rollback_errors else ""
-        raise AdminError(f"Autopilot runtime refresh rolled back: {exc}{suffix}") from exc
-    return {"status": "refreshed", "dry_run": False, "installations": len(plans),
-            "repositories": [plan["repository"] for plan in plans]}
+                action()
+            except (AdminError, OSError, ValueError, KeyError) as rollback_exc:
+                rollback_errors.append(str(rollback_exc))
+
+        for plan in reversed(touched):
+            rollback(lambda: plan.call("edit", "--disabled"))
+            rollback(lambda: close_coordinators(plan.config))
+        for plan in reversed(plans):
+            rollback(plan.runtime.restore)
+            rollback(plan.runtime.discard_staging)
+        for plan in reversed(touched):
+            rollback(lambda: plan.call("edit", *plan.previous_args))
+            if (
+                plan.expected["enabled"]
+                and not plan.runtime.backed_up
+                and not plan.runtime.installed
+            ):
+                rollback(lambda: ensure_coordinator(plan.path, pause_missing=False))
+        suffix = (
+            f"; rollback errors: {'; '.join(rollback_errors)}"
+            if rollback_errors
+            else ""
+        )
+        raise AdminError(
+            f"Autopilot runtime refresh rolled back: {exc}{suffix}"
+        ) from exc
+    cleanup_errors: list[str] = []
+    for plan in plans:
+        try:
+            plan.runtime.discard_backup()
+        except AdminError as exc:
+            cleanup_errors.append(str(exc))
+    result = {
+        "status": "refreshed",
+        "dry_run": False,
+        "installations": len(plans),
+        "repositories": repositories,
+    }
+    if cleanup_errors:
+        result["backup_cleanup_errors"] = cleanup_errors
+    return result
 
 
-def restore_legacy_launch_agent(paths: dict[str, Path | str], was_loaded: bool) -> None:
-    plist_path = Path(paths["plist"])
-    backup_path = Path(paths["legacy_plist_backup"])
-    if not plist_path.exists() and backup_path.exists():
-        plist_path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(backup_path, plist_path)
-    if was_loaded and plist_path.exists():
-        domain = f"gui/{os.getuid()}"
-        command(["launchctl", "bootout", domain, str(plist_path)])
-        checked(["launchctl", "bootstrap", domain, str(plist_path)])
-        checked(["launchctl", "kickstart", f"{domain}/{paths['launch_label']}"])
-
-
-def install(repo_path: Path, label: str, default_agent: str, allowed_agents: list[str],
-            load: bool = True, *,
-            max_concurrent_workers: int = 3,
-            max_attempts: int = 2,
-            worker_timeout_seconds: int = 2700,
-            heartbeat_timeout_seconds: int = 900,
-            publication: str = "auto-merge",
-            merge_method: str = "squash",
-            pre_merge_commands: list[str] | None = None,
-            require_ci: bool = True,
-            worker_mode: str = "standard") -> dict[str, Any]:
+def install(
+    repo_path: Path,
+    label: str,
+    default_agent: str,
+    allowed_agents: list[str],
+    load: bool = True,
+    *,
+    agent_launch: dict[str, dict[str, str]] | None = None,
+    max_concurrent_workers: int = 3,
+    max_attempts: int = 2,
+    worker_timeout_seconds: int = 2700,
+    heartbeat_timeout_seconds: int = 900,
+    publication: str = "auto-merge",
+    merge_method: str = "squash",
+    pre_merge_commands: list[str] | None = None,
+    require_ci: bool = True,
+    worker_mode: str = "standard",
+) -> dict[str, Any]:
     repo = repository_root(repo_path)
     login_result = command(["gh", "api", "user", "--jq", ".login"])
     if login_result.returncode:
         raise AdminError("GitHub CLI is not authenticated")
-    orca = shutil.which("orca")
-    if not orca:
-        raise AdminError("Orca CLI was not found")
     allowed_agents = list(dict.fromkeys([default_agent, *allowed_agents]))
     metadata = repository_metadata(repo)
-    login = login_result.stdout.strip()
     paths = build_paths(metadata["id"])
+    config_path = Path(paths["config"])
+    previous_config = read_config(config_path) if config_path.exists() else {}
+    orca = orca_platform.resolve_orca_cli(configured_orca(previous_config))
     config = build_config(
-        repo, metadata, login, str(Path(orca).resolve()), label, paths,
-        default_agent, allowed_agents,
+        repo,
+        metadata,
+        login_result.stdout.strip(),
+        orca,
+        label,
+        paths,
+        default_agent,
+        allowed_agents,
         max_concurrent_workers=max_concurrent_workers,
         max_attempts=max_attempts,
         worker_timeout_seconds=worker_timeout_seconds,
@@ -778,83 +1163,137 @@ def install(repo_path: Path, label: str, default_agent: str, allowed_agents: lis
         require_ci=require_ci,
         worker_mode=worker_mode,
     )
-    label_created = ensure_label(metadata["nameWithOwner"], label)
-    config_path = Path(paths["config"])
+    if agent_launch is not None:
+        orca_platform.validate_agent_launch(agent_launch)
+        config["orca"]["agent_launch"] = agent_launch
+    elif "agent_launch" in previous_config.get("orca", {}):
+        config["orca"]["agent_launch"] = previous_config["orca"]["agent_launch"]
+    if "pre_merge" in previous_config:
+        config["pre_merge"] = previous_config["pre_merge"]
+    config["policy"]["required_checks"] = previous_config.get("policy", {}).get(
+        "required_checks", []
+    )
+    schedule_args = automation_arguments(config, config_path, enabled=load)
+    identifier, previous = existing_automation(config, previous_config)
+    previous_args = automation_spec_arguments(previous) if previous is not None else []
     marker_path = git_common_dir(repo) / "github-issue-autopilot.json"
-    if config_path.exists():
-        try:
-            previous_config = json.loads(config_path.read_text(encoding="utf-8"))
-            previous_scheduler = previous_config.get("scheduler", {})
-            if previous_scheduler.get("backend") == "orca-automation":
-                config["scheduler"]["automation_id"] = previous_scheduler.get("automation_id")
-        except (OSError, json.JSONDecodeError):
-            pass
-    managed_files = [config_path, Path(paths["runtime_admin"]), Path(paths["runtime_watcher"]),
-                     marker_path, Path(paths["plist"]), Path(paths["legacy_plist_backup"])]
-    snapshot = file_snapshot(managed_files)
-    legacy_was_loaded = command(
-        ["launchctl", "print", f"gui/{os.getuid()}/{paths['launch_label']}"]
-    ).returncode == 0 if sys.platform == "darwin" else False
-    created_automation: str | None = None
-    previous_automation: dict[str, Any] | None = None
-    identifier: str | None = None
+    snapshot = file_snapshot([config_path, marker_path])
+    label_created = ensure_label(metadata["nameWithOwner"], label)
+    runtime = RuntimeSwap(Path(paths["runtime"]))
+    runtime.target.parent.mkdir(parents=True, exist_ok=True)
+    touched = False
     try:
-        atomic_write(config_path, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode())
-        atomic_write(Path(paths["runtime_admin"]), Path(__file__).read_bytes())
-        atomic_write(Path(paths["runtime_watcher"]), Path(__file__).resolve().with_name("issue_watcher.py").read_bytes())
-        identifier, created, previous_automation = configure_automation(
-            config, config_path, enabled=load
+        runtime.stage()
+        if identifier is None:
+            identifier = create_automation(config, config_path)
+        touched = True
+        record_automation(config, identifier)
+        if previous is not None:
+            orca_json(orca, "automations", "edit", identifier, "--disabled")
+        close_coordinators(config)
+        runtime.swap()
+        atomic_write(
+            config_path,
+            (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),
         )
-        if created:
-            created_automation = identifier
-        marker_value = {"schema_version": 3, "config": str(config_path), "label": label,
-                        "repository_id": metadata["id"], "repository": metadata["nameWithOwner"],
-                        "scheduler": {"backend": "orca-automation", "automation_id": identifier}}
-        atomic_write(marker_path,
-                     (json.dumps(marker_value, ensure_ascii=False, indent=2) + "\n").encode())
-        legacy = {"was_loaded": False, "backup": None}
-        if sys.platform == "darwin":
-            legacy = disable_legacy_launch_agent(paths)
+        orca_json(orca, "automations", "edit", identifier, *schedule_args)
+        marker_value = {
+            "schema_version": 3,
+            "config": str(config_path),
+            "label": label,
+            "repository_id": metadata["id"],
+            "repository": metadata["nameWithOwner"],
+            "automation": config["automation"],
+            "scheduler": {"backend": "orca-automation", "automation_id": identifier},
+        }
+        atomic_write(
+            marker_path,
+            (json.dumps(marker_value, ensure_ascii=False, indent=2) + "\n").encode(),
+        )
         if load:
-            close_coordinators(config)
             coordinator = ensure_coordinator(config_path)
         else:
-            close_coordinators(config)
             coordinator = {"status": "disabled", "terminal": None}
         health = scheduler_health(config_path)
-        if load and not health["ok"]:
-            raise AdminError("Orca Automation failed post-install verification: "
-                             + "; ".join(health["errors"]))
-    except (AdminError, OSError) as exc:
-        try:
-            close_coordinators(config)
-        except (AdminError, OSError, KeyError):
-            pass
-        if created_automation:
+        if not health["configuration_matches"] or health["enabled"] != load:
+            raise AdminError(
+                "Orca Automation failed post-install verification: "
+                + "; ".join(health["errors"])
+            )
+        if load and coordinator["status"] not in {"running", "started"}:
+            raise AdminError(
+                f"Autopilot coordinator did not start: {coordinator['status']}"
+            )
+    except (AdminError, OSError, ValueError, KeyError) as exc:
+        rollback_errors: list[str] = []
+
+        def rollback(action: Callable[[], object]) -> None:
             try:
-                orca_json(str(Path(orca).resolve()), "automations", "remove", created_automation)
-            except (AdminError, OSError):
-                pass
-        elif identifier and previous_automation:
-            try:
-                orca_json(str(Path(orca).resolve()), "automations", "edit", identifier,
-                          *automation_spec_arguments(previous_automation))
-            except (AdminError, OSError):
-                pass
-        restore_files(snapshot)
-        if sys.platform == "darwin":
-            try:
-                restore_legacy_launch_agent(paths, legacy_was_loaded)
-            except (AdminError, OSError):
-                pass
-        suffix = f"; GitHub label {label} was created and remains" if label_created else ""
+                action()
+            except (AdminError, OSError, ValueError, KeyError) as rollback_exc:
+                rollback_errors.append(str(rollback_exc))
+
+        if touched:
+            rollback(
+                lambda: orca_json(
+                    orca,
+                    "automations",
+                    "edit",
+                    configured_automation_id(config),
+                    "--disabled",
+                )
+            )
+            rollback(lambda: close_coordinators(config))
+        rollback(runtime.restore)
+        rollback(runtime.discard_staging)
+        rollback(lambda: restore_files(snapshot))
+        if touched:
+            if previous is None:
+                rollback(
+                    lambda: orca_json(
+                        orca, "automations", "remove", configured_automation_id(config)
+                    )
+                )
+            else:
+                rollback(
+                    lambda: orca_json(
+                        orca,
+                        "automations",
+                        "edit",
+                        configured_automation_id(config),
+                        *previous_args,
+                    )
+                )
+                if (
+                    previous["enabled"]
+                    and not runtime.backed_up
+                    and not runtime.installed
+                ):
+                    rollback(
+                        lambda: ensure_coordinator(config_path, pause_missing=False)
+                    )
+        if label_created:
+            rollback_errors.append(f"GitHub label {label} was created and remains")
+        suffix = "; " + "; ".join(rollback_errors) if rollback_errors else ""
         raise AdminError(f"{exc}{suffix}") from exc
-    return {"status": "installed", "repository": metadata["nameWithOwner"], "label": label,
-            "label_created": label_created, "config": str(config_path),
-            "scheduler": "orca-automation", "automation_id": identifier,
-            "automation_enabled": load, "coordinator": coordinator,
-            "legacy_launch_agent": legacy, "default_agent": default_agent,
-            "allowed_agents": allowed_agents}
+    result = {
+        "status": "installed",
+        "repository": metadata["nameWithOwner"],
+        "label": label,
+        "label_created": label_created,
+        "config": str(config_path),
+        "scheduler": "orca-automation",
+        "automation_id": identifier,
+        "automation_enabled": load,
+        "coordinator": coordinator,
+        "default_agent": default_agent,
+        "allowed_agents": allowed_agents,
+    }
+    try:
+        runtime.discard_backup()
+    except AdminError as exc:
+        result["backup_cleanup_errors"] = [str(exc)]
+    return result
 
 
 def marker(repo_path: Path) -> dict[str, Any]:
@@ -866,122 +1305,51 @@ def marker(repo_path: Path) -> dict[str, Any]:
         raise AdminError("Autopilot is not configured for this repository") from exc
 
 
-def run_watcher(repo_path: Path, operation: str, extra: list[str] | None = None) -> dict[str, Any]:
+def run_watcher(
+    repo_path: Path, operation: str, extra: list[str] | None = None
+) -> dict[str, Any]:
     info = marker(repo_path)
     watcher = Path(__file__).resolve().with_name("issue_watcher.py")
-    argv = [sys.executable, str(watcher), operation, "--config", info["config"], *(extra or [])]
+    argv = [
+        sys.executable,
+        str(watcher),
+        operation,
+        "--config",
+        info["config"],
+        *(extra or []),
+    ]
     result = command(argv)
     try:
         watcher_result = json.loads(result.stdout or result.stderr)
     except json.JSONDecodeError as exc:
-        raise AdminError(result.stderr.strip() or result.stdout.strip() or "watcher returned invalid JSON") from exc
+        raise AdminError(
+            result.stderr.strip()
+            or result.stdout.strip()
+            or "watcher returned invalid JSON"
+        ) from exc
     if result.returncode and operation != "doctor":
-        raise AdminError((watcher_result.get("error") if isinstance(watcher_result, dict) else None)
-                         or result.stderr.strip() or "watcher command failed")
+        raise AdminError(
+            (watcher_result.get("error") if isinstance(watcher_result, dict) else None)
+            or result.stderr.strip()
+            or "watcher command failed"
+        )
     if not isinstance(watcher_result, dict) or watcher_result.get("status") == "error":
-        raise AdminError(watcher_result.get("error", "watcher command failed")
-                         if isinstance(watcher_result, dict)
-                         else "watcher returned invalid JSON")
+        raise AdminError(
+            watcher_result.get("error", "watcher command failed")
+            if isinstance(watcher_result, dict)
+            else "watcher returned invalid JSON"
+        )
     return watcher_result
-
-
-def launchctl_arguments(output: str) -> list[str]:
-    arguments: list[str] = []
-    reading = False
-    for line in output.splitlines():
-        stripped = line.strip()
-        if stripped == "arguments = {":
-            reading = True
-        elif reading and stripped == "}":
-            break
-        elif reading and stripped:
-            arguments.append(stripped)
-    return arguments
-
-
-def loaded_launch_agent_matches(output: str, expected: dict[str, Any]) -> bool:
-    values: dict[str, str] = {}
-    for line in output.splitlines():
-        stripped = line.strip()
-        if " = " in stripped:
-            key, value = stripped.split(" = ", 1)
-            values[key] = value
-    properties = {item.strip() for item in values.get("properties", "").split("|")}
-    return (
-        launchctl_arguments(output) == expected["ProgramArguments"]
-        and values.get("run interval") == f"{expected['StartInterval']} seconds"
-        and values.get("stdout path") == expected["StandardOutPath"]
-        and values.get("stderr path") == expected["StandardErrorPath"]
-        and ("runatload" in properties) == bool(expected["RunAtLoad"])
-    )
-
-
-def launch_agent_health(info: dict[str, Any]) -> dict[str, Any]:
-    paths = build_paths(info["repository_id"])
-    plist_path = Path(paths["plist"])
-    config_path = Path(info["config"])
-    health: dict[str, Any] = {
-        "ok": False,
-        "label": paths["launch_label"],
-        "plist": str(plist_path),
-        "plist_exists": plist_path.is_file(),
-        "configuration_matches": False,
-        "loaded": False,
-        "loaded_configuration_matches": False,
-        "errors": [],
-    }
-    expected: dict[str, Any] | None = None
-    if health["plist_exists"]:
-        try:
-            actual = plistlib.loads(plist_path.read_bytes())
-            expected = plistlib.loads(build_plist(paths, config_path))
-            health["configuration_matches"] = actual == expected
-        except (OSError, plistlib.InvalidFileException):
-            health["errors"].append("LaunchAgent plist is invalid")
-        if not health["configuration_matches"] and not health["errors"]:
-            health["errors"].append("LaunchAgent plist does not match the installed configuration")
-    else:
-        health["errors"].append("LaunchAgent plist is missing")
-    domain = f"gui/{os.getuid()}"
-    loaded = command(["launchctl", "print", f"{domain}/{paths['launch_label']}"])
-    health["loaded"] = loaded.returncode == 0
-    if not health["loaded"]:
-        health["errors"].append("LaunchAgent is not loaded")
-    elif expected is not None:
-        health["loaded_configuration_matches"] = loaded_launch_agent_matches(loaded.stdout, expected)
-        if not health["loaded_configuration_matches"]:
-            health["errors"].append("Loaded LaunchAgent does not match the installed configuration")
-    health["ok"] = bool(health["plist_exists"] and health["configuration_matches"]
-                        and health["loaded"] and health["loaded_configuration_matches"])
-    return health
 
 
 def doctor(repo_path: Path) -> dict[str, Any]:
     info = marker(repo_path)
+    scheduler = scheduler_health(Path(info["config"]))
+    if not scheduler["exists"]:
+        return {"ok": False, "scheduler": scheduler}
     result = dict(run_watcher(repo_path, "doctor"))
-    config_path = Path(info["config"])
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        config = {}
-    if config.get("schema_version") == 3:
-        result["scheduler"] = scheduler_health(config_path)
-        paths = build_paths(info["repository_id"])
-        legacy_loaded = command([
-            "launchctl", "print", f"gui/{os.getuid()}/{paths['launch_label']}"
-        ]).returncode == 0 if sys.platform == "darwin" else False
-        result["legacy_launch_agent"] = {
-            "loaded": legacy_loaded,
-            "backup": str(paths["legacy_plist_backup"])
-            if Path(paths["legacy_plist_backup"]).exists() else None,
-        }
-        if legacy_loaded:
-            result["scheduler"]["errors"].append("legacy LaunchAgent is still loaded")
-            result["scheduler"]["ok"] = False
-        result["ok"] = bool(result.get("ok") and result["scheduler"]["ok"])
-    else:
-        result["launch_agent"] = launch_agent_health(info)
-        result["ok"] = bool(result.get("ok") and result["launch_agent"]["ok"])
+    result["scheduler"] = scheduler
+    result["ok"] = bool(result.get("ok") and scheduler["ok"])
     return result
 
 
@@ -990,67 +1358,51 @@ def list_installations() -> dict[str, Any]:
     for config_path, config in installed_configs():
         info = config_info(config_path, config)
         path = Path(str(info["repo_path"]))
-        ledger = ledger_summary(Path(config.get("state_db", config_path.parent / "state.sqlite3")))
+        ledger = ledger_summary(
+            Path(config.get("state_db", config_path.parent / "state.sqlite3"))
+        )
         scheduler = scheduler_health(config_path)
-        installations.append({
-            "repository": info["repository"],
-            "repository_id": info["repository_id"],
-            "repo_path": str(path),
-            "git_root": exact_git_root(path),
-            "automation_id": info["scheduler"].get("automation_id"),
-            "automation_exists": scheduler["exists"],
-            "automation_enabled": scheduler["enabled"],
-            "issues": ledger["issues"],
-            "unresolved": len(ledger["unresolved"]),
-            "artifact_blockers": len(ledger["artifact_blockers"]),
-        })
+        installations.append(
+            {
+                "repository": info["repository"],
+                "repository_id": info["repository_id"],
+                "repo_path": str(path),
+                "git_root": exact_git_root(path),
+                "automation_id": info["scheduler"].get("automation_id"),
+                "automation_exists": scheduler["exists"],
+                "automation_enabled": scheduler["enabled"],
+                "issues": ledger["issues"],
+                "unresolved": len(ledger["unresolved"]),
+                "artifact_blockers": len(ledger["artifact_blockers"]),
+            }
+        )
     return {"status": "ok", "installations": installations}
 
 
-def stop(repo_path: Path | None = None, repository: str | None = None,
-         repository_id: str | None = None) -> dict[str, Any]:
+def stop(
+    repo_path: Path | None = None,
+    repository: str | None = None,
+    repository_id: str | None = None,
+) -> dict[str, Any]:
     info = resolve_info(repo_path, repository, repository_id)
-    config_path = Path(info["config"])
-    config = read_config(config_path)
-    if config.get("schema_version") == 3:
-        scheduler = config.get("scheduler", {})
-        identifier = scheduler.get("automation_id")
-        if not identifier:
-            raise AdminError("Orca Automation ID is missing")
-        orca_json(config["orca"]["cli"], "automations", "edit", identifier, "--disabled")
-        close_coordinators(config)
-        return {"status": "stopped", "repository": info["repository"],
-                "state_preserved": True, "automation_id": identifier,
-                "automation_enabled": False}
-    paths = build_paths(info["repository_id"])
-    domain = f"gui/{os.getuid()}"
-    plist_path = Path(paths["plist"])
-    disabled_path = Path(paths["root"]) / "disabled.plist"
-    if plist_path.exists():
-        bootout = command(["launchctl", "bootout", domain, str(plist_path)])
-        if bootout.returncode and command(
-            ["launchctl", "print", f"{domain}/{paths['launch_label']}"]
-        ).returncode == 0:
-            raise AdminError(bootout.stderr.strip() or "failed to stop LaunchAgent")
-        disabled_path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(plist_path, disabled_path)
-    try:
-        config = json.loads(Path(info["config"]).read_text(encoding="utf-8"))
-        orca = config.get("orca", {}).get("cli")
-        if orca:
-            terminals = orca_json(orca, "terminal", "list", "--worktree",
-                                  f"path:{config['repositories'][0]['repo_path']}")
-            for item in terminals.get("result", {}).get("terminals", []):
-                if item.get("title") == COORDINATOR_TITLE and item.get("handle"):
-                    orca_json(orca, "terminal", "close", "--terminal", item["handle"])
-    except (AdminError, OSError, json.JSONDecodeError):
-        pass
-    return {"status": "stopped", "repository": info["repository"], "state_preserved": True,
-            "disabled_plist": str(disabled_path) if disabled_path.exists() else None}
+    config = read_config(Path(info["config"]))
+    identifier = configured_automation_id(config)
+    orca_json(configured_orca(config), "automations", "edit", identifier, "--disabled")
+    close_coordinators(config)
+    return {
+        "status": "stopped",
+        "repository": info["repository"],
+        "state_preserved": True,
+        "automation_id": identifier,
+        "automation_enabled": False,
+    }
 
 
-def uninstall(repo_path: Path | None = None, repository: str | None = None,
-              repository_id: str | None = None) -> dict[str, Any]:
+def uninstall(
+    repo_path: Path | None = None,
+    repository: str | None = None,
+    repository_id: str | None = None,
+) -> dict[str, Any]:
     info = resolve_info(repo_path, repository, repository_id)
     config_path = Path(info["config"])
     config = read_config(config_path)
@@ -1060,36 +1412,49 @@ def uninstall(repo_path: Path | None = None, repository: str | None = None,
         raise AdminError("repository ID is required for safe uninstall")
     paths = build_paths(configured_id)
     active_root = Path(paths["root"])
-    if config_path.resolve() != Path(paths["config"]).resolve() or active_root.parent != state_root():
-        raise AdminError("configuration is outside the repository-isolated state directory")
+    if (
+        config_path.resolve() != Path(paths["config"]).resolve()
+        or active_root.parent != state_root()
+    ):
+        raise AdminError(
+            "configuration is outside the repository-isolated state directory"
+        )
 
-    stop(repository=configured["repository"])
+    identifier = configured_automation_id(config)
+    stop(repository_id=configured_id)
     ledger = ledger_summary(Path(config["state_db"]))
     blockers = [*ledger["unresolved"], *ledger["artifact_blockers"]]
     if blockers:
-        labels = ", ".join(f"#{item['issue_number']} ({item['status']})" for item in blockers)
+        labels = ", ".join(
+            f"#{item['issue_number']} ({item['status']})" for item in blockers
+        )
         raise AdminError(f"uninstall blocked by unresolved attempts: {labels}")
 
-    scheduler = config.get("scheduler", {})
-    identifier = scheduler.get("automation_id")
-    if not isinstance(identifier, str) or not identifier:
-        raise AdminError("Orca Automation ID is missing")
     archive_parent = state_root() / "archives"
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive_path = archive_parent / f"{stamp}-{paths['key']}"
     if archive_path.exists():
         raise AdminError("archive destination already exists")
-    runs = orca_json(config["orca"]["cli"], "automations", "runs", "--id", identifier)
-    atomic_write(active_root / "automation-runs.json",
-                 (json.dumps(runs, ensure_ascii=False, indent=2) + "\n").encode())
+    runs = orca_json(configured_orca(config), "automations", "runs", "--id", identifier)
+    atomic_write(
+        active_root / "automation-runs.json",
+        (json.dumps(runs, ensure_ascii=False, indent=2) + "\n").encode(),
+    )
     archived_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
-    manifest = {"schema_version": 1, "archived_at": archived_at,
-                "repository": configured["repository"], "repository_id": configured_id,
-                "repo_path": configured["repo_path"], "automation_id": identifier,
-                "ledger": ledger}
-    atomic_write(active_root / "archive-manifest.json",
-                 (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode())
-    orca_json(config["orca"]["cli"], "automations", "remove", identifier)
+    manifest = {
+        "schema_version": 1,
+        "archived_at": archived_at,
+        "repository": configured["repository"],
+        "repository_id": configured_id,
+        "repo_path": configured["repo_path"],
+        "automation_id": identifier,
+        "ledger": ledger,
+    }
+    atomic_write(
+        active_root / "archive-manifest.json",
+        (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode(),
+    )
+    orca_json(configured_orca(config), "automations", "remove", identifier)
 
     marker_removed = False
     repo = Path(configured["repo_path"])
@@ -1102,10 +1467,15 @@ def uninstall(repo_path: Path | None = None, repository: str | None = None,
             marker_removed = False
     archive_parent.mkdir(parents=True, exist_ok=True)
     os.replace(active_root, archive_path)
-    return {"status": "uninstalled", "repository": configured["repository"],
-            "automation_removed": True, "state_archived": True,
-            "archive": str(archive_path), "marker_removed": marker_removed,
-            "local_repository_removed": False}
+    return {
+        "status": "uninstalled",
+        "repository": configured["repository"],
+        "automation_removed": True,
+        "state_archived": True,
+        "archive": str(archive_path),
+        "marker_removed": marker_removed,
+        "local_repository_removed": False,
+    }
 
 
 def selector_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1115,40 +1485,107 @@ def selector_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--repository-id")
 
 
+def parse_agent_launch(
+    models: list[str], efforts: list[str], clear: bool
+) -> dict[str, dict[str, str]] | None:
+    if not (models or efforts or clear):
+        return None
+    if clear and (models or efforts):
+        raise AdminError("--clear-agent-launch cannot be combined with model or effort")
+    launch: dict[str, dict[str, str]] = {}
+    for field, entries in (("model", models), ("effort", efforts)):
+        for entry in entries:
+            agent, separator, value = entry.partition("=")
+            if not separator or not agent.strip() or not value.strip():
+                raise AdminError(f"--agent-{field} requires AGENT=VALUE")
+            launch.setdefault(agent.strip(), {})[field] = value.strip()
+    return launch
+
+
 def parser() -> argparse.ArgumentParser:
     main = argparse.ArgumentParser(description=__doc__)
     commands = main.add_subparsers(dest="operation", required=True)
     install_parser = commands.add_parser("install")
     install_parser.add_argument("--repo-path", type=Path, default=Path.cwd())
     install_parser.add_argument("--label", default="agent-ready")
-    install_parser.add_argument("--agent", default="codex", help="repository default Orca agent ID")
-    install_parser.add_argument("--allow-agent", action="append", default=[],
-                                help="additional agent:<id> label override allowed for this repository")
-    install_parser.add_argument("--max-concurrent", type=int, default=3,
-                                help="maximum concurrent Orca workers (1-3)")
-    install_parser.add_argument("--max-attempts", type=int, default=2,
-                                help="maximum automatic attempts per Issue")
-    install_parser.add_argument("--worker-timeout", type=int, default=2700,
-                                help="hard timeout in seconds for a running Orca worker")
-    install_parser.add_argument("--heartbeat-timeout", type=int, default=900,
-                                help="stall timeout in seconds without new worker output (0 disables)")
-    install_parser.add_argument("--publication", choices=("auto-merge", "pr-only", "never"),
-                                default="auto-merge",
-                                help="post-verification flow: auto-merge (default), pr-only, or never")
-    install_parser.add_argument("--merge-method", choices=("squash", "merge", "rebase"),
-                                default="squash",
-                                help="GitHub PR merge strategy for auto-merge")
-    install_parser.add_argument("--pre-merge-command", action="append", default=[],
-                                help="verification command to run in the worktree before PR publication/merge")
-    install_parser.add_argument("--no-require-ci", action="store_true",
-                                help="do not wait for GitHub PR status checks before auto-merging")
-    install_parser.add_argument("--worker-mode", choices=("standard", "lite"),
-                                default="standard",
-                                help="worker execution profile: standard (default) or lite (single-session, no separate reviewer)")
-    install_parser.add_argument("--disabled", action="store_true",
-                                help="create or update the Orca Automation without enabling it")
-    install_parser.add_argument("--no-load", action="store_true",
-                                help="deprecated alias for --disabled")
+    install_parser.add_argument(
+        "--agent", default="codex", help="repository default Orca agent ID"
+    )
+    install_parser.add_argument(
+        "--allow-agent",
+        action="append",
+        default=[],
+        help="additional agent:<id> label override allowed for this repository",
+    )
+    install_parser.add_argument(
+        "--agent-model", action="append", default=[], metavar="AGENT=MODEL"
+    )
+    install_parser.add_argument(
+        "--agent-effort", action="append", default=[], metavar="AGENT=LEVEL"
+    )
+    install_parser.add_argument("--clear-agent-launch", action="store_true")
+    install_parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=3,
+        help="maximum concurrent Orca workers (1-3)",
+    )
+    install_parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=2,
+        help="maximum automatic attempts per Issue",
+    )
+    install_parser.add_argument(
+        "--worker-timeout",
+        type=int,
+        default=2700,
+        help="hard timeout in seconds for a running Orca worker",
+    )
+    install_parser.add_argument(
+        "--heartbeat-timeout",
+        type=int,
+        default=900,
+        help="stall timeout in seconds without new worker output (0 disables)",
+    )
+    install_parser.add_argument(
+        "--publication",
+        choices=("auto-merge", "pr-only", "never"),
+        default="auto-merge",
+        help="post-verification flow: auto-merge (default), pr-only, or never",
+    )
+    install_parser.add_argument(
+        "--merge-method",
+        choices=("squash", "merge", "rebase"),
+        default="squash",
+        help="GitHub PR merge strategy for auto-merge",
+    )
+    install_parser.add_argument(
+        "--pre-merge-command",
+        action="append",
+        default=[],
+        help="verification command to run in the worktree before PR publication/merge",
+    )
+    install_parser.add_argument(
+        "--no-require-ci",
+        action="store_true",
+        help="do not wait for GitHub PR status checks before auto-merging",
+    )
+    install_parser.add_argument(
+        "--worker-mode",
+        choices=("standard", "lite"),
+        default="standard",
+        help="worker execution profile: standard (default) or lite "
+        "(single-session, no separate reviewer)",
+    )
+    install_parser.add_argument(
+        "--disabled",
+        action="store_true",
+        help="create or update the Orca Automation without enabling it",
+    )
+    install_parser.add_argument(
+        "--no-load", action="store_true", help="deprecated alias for --disabled"
+    )
     for name in ("doctor", "status"):
         sub = commands.add_parser(name)
         sub.add_argument("--repo-path", type=Path, default=Path.cwd())
@@ -1187,8 +1624,14 @@ def main() -> int:
     try:
         if args.operation == "install":
             result = install(
-                args.repo_path, args.label, args.agent, args.allow_agent,
+                args.repo_path,
+                args.label,
+                args.agent,
+                args.allow_agent,
                 not (args.disabled or args.no_load),
+                agent_launch=parse_agent_launch(
+                    args.agent_model, args.agent_effort, args.clear_agent_launch
+                ),
                 max_concurrent_workers=args.max_concurrent,
                 max_attempts=args.max_attempts,
                 worker_timeout_seconds=args.worker_timeout,
@@ -1221,17 +1664,25 @@ def main() -> int:
                 extra.append("--discard-worktree")
             result = run_watcher(args.repo_path, "retry", extra)
         elif args.operation == "discard":
-            result = run_watcher(args.repo_path, "discard", ["--issue-url", args.issue_url])
+            result = run_watcher(
+                args.repo_path, "discard", ["--issue-url", args.issue_url]
+            )
         elif args.operation == "prune":
             extra = ["--older-than-hours", str(args.older_than_hours)]
             if args.dry_run:
                 extra.append("--dry-run")
             result = run_watcher(args.repo_path, "prune", extra)
         else:
-            result = run_watcher(args.repo_path, "accept",
-                                 ["--issue-url", args.issue_url, "--target-branch", args.target_branch])
+            result = run_watcher(
+                args.repo_path,
+                "accept",
+                ["--issue-url", args.issue_url, "--target-branch", args.target_branch],
+            )
     except (AdminError, OSError, ValueError, json.JSONDecodeError) as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(
+            json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
+            file=sys.stderr,
+        )
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     if args.operation == "automation-precheck":
@@ -1239,5 +1690,13 @@ def main() -> int:
     return 2 if args.operation == "doctor" and not result.get("ok") else 0
 
 
+def _utf8_output() -> None:
+    # Piped output on Windows uses a legacy code page that cannot encode the UI text.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
+    _utf8_output()
     raise SystemExit(main())

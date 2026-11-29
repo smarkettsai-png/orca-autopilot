@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 // Interactive Claude Code-style Terminal TUI for GitHub Issue Workflow.
 // Features an always-ready bottom composer, slash command palette (/bug, /direct,
-// /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, bracketed paste,
-// and macOS clipboard screenshot paste (^V).
+// /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
-import { basename, resolve } from 'node:path'
-import type { IssueKind, NeedsYouItem, SavedAttachment, SubmitMode } from '../protocol'
+import { basename } from 'node:path'
+import { findAutopilotConfigForRepo } from '../board-data'
+import type { IssueKind, NeedsYouItem, SubmitMode } from '../protocol'
 import {
   appendInlineAttachment,
   backspaceWithInlineAttachments,
@@ -22,7 +22,6 @@ import {
 import { InputParser, type InputEvent } from './input'
 import {
   attachLocalFilePaths,
-  captureClipboardAttachments,
   formatDefaultTerminalTitle,
   formatOscTitleSequence,
   loadBoardSnapshot,
@@ -50,6 +49,7 @@ import {
 import { ANSI, type CursorPosition, type ScreenBuffer } from './screen'
 
 const POLL_INTERVAL_MS = 12_000
+const AGENT_EFFORTS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
@@ -82,7 +82,7 @@ export function parseTuiCliArgs(
       targetPath = arg
     }
   }
-  const cleanTitle = title !== undefined ? sanitizeTerminalTitle(title) : ''
+  const cleanTitle = title === undefined ? '' : sanitizeTerminalTitle(title)
   return {
     targetPath: targetPath || fallbackCwd,
     ...(cleanTitle ? { title: cleanTitle } : {})
@@ -110,7 +110,7 @@ export class IssueBoardTui {
   private cleanedUp = false
 
   constructor(targetPath: string, options?: IssueBoardTuiOptions) {
-    this.targetPath = resolve(targetPath)
+    this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
@@ -385,30 +385,26 @@ export class IssueBoardTui {
 
   private openSettingsModal() {
     const snap = this.state.snapshot
-    const def = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowed =
-      snap && snap.allowedAgents.length > 0 ? Array.from(new Set([def, ...snap.allowedAgents])) : [def]
+    const config = findAutopilotConfigForRepo(snap?.repoPath || this.targetPath, snap?.repository ?? null)
+    const def = config?.defaultAgent || snap?.defaultAgent || snap?.preferredAgent || 'codex'
+    const allowed = Array.from(new Set([def, ...(config?.allowedAgents ?? snap?.allowedAgents ?? [])]))
+    const agentLaunch = config?.agentLaunch ?? {}
     this.state.modal = {
       type: 'settings',
       defaultAgent: def,
       allowedAgents: allowed,
+      agentIds: Array.from(new Set([
+        ...(snap?.installedAgents ?? []).map((agent) => agent.id),
+        ...allowed,
+        ...Object.keys(agentLaunch)
+      ])),
+      agentLaunch: Object.assign(Object.create(null), agentLaunch),
+      modelInput: null,
+      modelPicker: null,
       cursor: 0,
       saving: false
     }
     this.render()
-  }
-
-  private getSettingsAgentIds(): string[] {
-    const modal = this.state.modal
-    if (modal.type !== 'settings') return []
-    const installed = this.state.snapshot?.installedAgents ?? []
-    return Array.from(
-      new Set([
-        ...installed.map((a) => a.id),
-        ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
-      ])
-    )
   }
 
   private executeSlashCommand(id: SlashCommandId, arg: string) {
@@ -486,10 +482,6 @@ export class IssueBoardTui {
       case 'stop':
         c.text = existingTokens
         void this.handleStopAutopilot()
-        return
-      case 'paste':
-        c.text = existingTokens
-        void this.handlePasteClipboardImage()
         return
       case 'title':
         c.text = existingTokens
@@ -658,9 +650,6 @@ export class IssueBoardTui {
         void this.handleSyncDivergedBranch(item)
         return
       }
-      case 'reply-paste-image':
-        void this.handlePasteClipboardImage()
-        return
       case 'remove-composer-attachment': {
         const id = Number(payload)
         const c = this.state.composer
@@ -684,19 +673,15 @@ export class IssueBoardTui {
         void this.handleReplySubmit()
         return
       case 'settings-click-agent': {
-        if (this.state.modal.type !== 'settings') return
+        const modal = this.state.modal
+        if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
         const idx = Number(payload)
-        const ids = this.getSettingsAgentIds()
-        const id = ids[idx]
+        const id = modal.agentIds[idx]
         if (!id) return
-        if (this.state.modal.cursor === idx && this.state.modal.defaultAgent === id) {
-          return
-        }
-        this.state.modal.cursor = idx
-        this.state.modal.defaultAgent = id
-        if (!this.state.modal.allowedAgents.includes(id)) {
-          this.state.modal.allowedAgents.push(id)
-        }
+        if (modal.cursor === idx && modal.defaultAgent === id) return
+        modal.cursor = idx
+        modal.defaultAgent = id
+        if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
         this.render()
         return
       }
@@ -752,10 +737,6 @@ export class IssueBoardTui {
     if (ev.type === 'key') {
       if (ev.key === 'tab' && ev.shift) {
         this.cycleIssueKind()
-        return
-      }
-      if (ev.ctrl && ev.key === 'v') {
-        void this.handlePasteClipboardImage()
         return
       }
       if (ev.ctrl && ev.key === 'u') {
@@ -912,6 +893,37 @@ export class IssueBoardTui {
     const modal = this.state.modal
     if (modal.type === 'none') return
 
+    if (modal.type === 'settings' && (modal.modelInput || modal.modelPicker)) {
+      const { modelInput, modelPicker } = modal
+      if (ev.type === 'key' && ev.key === 'enter') {
+        const agent = modelInput?.agent ?? 'pi'
+        const model = modelPicker ? modelPicker.models[modelPicker.cursor] : modelInput?.text.trim()
+        if (model) modal.agentLaunch[agent] = { ...modal.agentLaunch[agent], model }
+        else delete modal.agentLaunch[agent]
+        modal.modelInput = null
+        modal.modelPicker = null
+      } else if (ev.type === 'key' && ev.key === 'escape') {
+        modal.modelInput = null
+        modal.modelPicker = null
+      } else if (modelPicker) {
+        if (ev.type === 'key' && ev.key === 'up') {
+          modelPicker.cursor = Math.max(0, modelPicker.cursor - 1)
+        } else if (ev.type === 'key' && ev.key === 'down') {
+          modelPicker.cursor = Math.min(modelPicker.models.length - 1, modelPicker.cursor + 1)
+        }
+      } else if (modelInput) {
+        if (ev.type === 'text' || ev.type === 'paste') {
+          modelInput.text += Array.from(ev.text).filter((ch) => ch >= ' ' && ch.charCodeAt(0) !== 127).join('')
+        } else if (ev.type === 'key' && ev.key === 'backspace') {
+          modelInput.text = Array.from(modelInput.text).slice(0, -1).join('')
+        } else if (ev.type === 'key' && ev.ctrl && ev.key === 'u') {
+          modelInput.text = ''
+        }
+      }
+      this.render()
+      return
+    }
+
     if (ev.type === 'key' && ev.key === 'escape') {
       this.state.modal = { type: 'none' }
       this.render()
@@ -919,16 +931,16 @@ export class IssueBoardTui {
     }
 
     if (modal.type === 'settings') {
-      const ids = this.getSettingsAgentIds()
+      if (modal.saving) return
+      const id = modal.agentIds[modal.cursor]
       if (ev.type === 'key') {
         if (ev.key === 'up') {
           modal.cursor = Math.max(0, modal.cursor - 1)
           this.render()
         } else if (ev.key === 'down') {
-          modal.cursor = Math.min(Math.max(0, ids.length - 1), modal.cursor + 1)
+          modal.cursor = Math.min(Math.max(0, modal.agentIds.length - 1), modal.cursor + 1)
           this.render()
         } else if (ev.key === 'enter') {
-          const id = ids[modal.cursor]
           if (id) {
             modal.defaultAgent = id
             if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
@@ -937,16 +949,34 @@ export class IssueBoardTui {
         } else if (ev.ctrl && ev.key === 's') {
           void this.handleSettingsSave()
         }
-      } else if (ev.type === 'text' && ev.text === ' ') {
-        const id = ids[modal.cursor]
-        if (id && id !== modal.defaultAgent) {
+      } else if (ev.type === 'text' && id) {
+        const key = ev.text.toLowerCase()
+        const launch = modal.agentLaunch[id]
+        if (key === 'm') {
+          const piModels = this.state.snapshot?.piModels
+          const currentModel = launch?.model ?? ''
+          if (id === 'pi' && piModels) {
+            const models = [...new Set(['', ...piModels, currentModel])]
+            modal.modelPicker = { models, cursor: models.indexOf(currentModel) }
+          } else {
+            modal.modelInput = { agent: id, text: currentModel }
+          }
+        } else if (key === 'e') {
+          if (!launch?.model) {
+            this.showError('请先设置模型，再选择 Effort')
+            return
+          }
+          const index = AGENT_EFFORTS.indexOf(launch.effort ?? '')
+          const effort = AGENT_EFFORTS[(index + 1) % AGENT_EFFORTS.length]
+          modal.agentLaunch[id] = effort ? { model: launch.model, effort } : { model: launch.model }
+        } else if (key === ' ' && id !== modal.defaultAgent) {
           if (modal.allowedAgents.includes(id)) {
             modal.allowedAgents = modal.allowedAgents.filter((a) => a !== id)
           } else {
             modal.allowedAgents.push(id)
           }
-          this.render()
         }
+        this.render()
       }
       return
     }
@@ -955,8 +985,6 @@ export class IssueBoardTui {
       if (ev.type === 'key') {
         if (ev.key === 'enter') {
           void this.handleReplySubmit()
-        } else if (ev.ctrl && ev.key === 'v') {
-          void this.handlePasteClipboardImage()
         } else if (ev.ctrl && ev.key === 'u') {
           modal.text = ''
           modal.attachments = []
@@ -993,42 +1021,10 @@ export class IssueBoardTui {
     }
   }
 
-  private async handlePasteClipboardImage() {
-    const repoPath = this.state.snapshot?.repoPath || this.targetPath
-    let attached: SavedAttachment[]
-    try {
-      attached = await captureClipboardAttachments(repoPath)
-    } catch (err) {
-      this.showError(err instanceof Error ? err.message : String(err))
-      return
-    }
-    if (attached.length === 0) {
-      this.showError('剪贴板中未检测到图片或文件')
-      return
-    }
-    if (this.state.modal.type === 'reply') {
-      for (const att of attached) {
-        const next = appendInlineAttachment(this.state.modal.text, this.state.modal.attachments, att)
-        this.state.modal.text = next.text
-        this.state.modal.attachments = next.attachments
-      }
-      this.render()
-      return
-    }
-    const c = this.state.composer
-    for (const att of attached) {
-      const next = appendInlineAttachment(c.text, c.attachments, att)
-      c.text = next.text
-      c.attachments = next.attachments
-    }
-    c.slashIndex = 0
-    this.render()
-  }
-
   private async handleComposerSubmit(overrideText?: string) {
     const c = this.state.composer
     if (c.submitting) return
-    const rawText = overrideText !== undefined ? overrideText : c.text
+    const rawText = overrideText ?? c.text
     const cleanedText = stripInlineAttachmentTokens(rawText, c.attachments)
     const { title, details } = splitComposerText(cleanedText)
     if (!title) {
@@ -1165,13 +1161,12 @@ export class IssueBoardTui {
     const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
     const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
     const lower = arg.trim().toLowerCase()
-    const nextMode: 'standard' | 'lite' = ['off', 'standard', 'full', '关闭', '标准'].includes(lower)
-      ? 'standard'
-      : ['on', 'lite', 'solo', '开启', '轻量'].includes(lower)
-        ? 'lite'
-        : snap?.workerMode === 'lite'
-          ? 'standard'
-          : 'lite'
+    let nextMode: 'standard' | 'lite' = snap?.workerMode === 'lite' ? 'standard' : 'lite'
+    if (['off', 'standard', 'full', '关闭', '标准'].includes(lower)) {
+      nextMode = 'standard'
+    } else if (['on', 'lite', 'solo', '开启', '轻量'].includes(lower)) {
+      nextMode = 'lite'
+    }
 
     this.state.loading = true
     this.render()
@@ -1237,8 +1232,8 @@ export class IssueBoardTui {
   }
 
   private async handleSettingsSave() {
-    if (this.state.modal.type !== 'settings' || this.state.modal.saving) return
     const modal = this.state.modal
+    if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
     const repoPath = this.state.snapshot?.repoPath || this.targetPath
     modal.saving = true
     this.render()
@@ -1246,7 +1241,8 @@ export class IssueBoardTui {
       await saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
-        allowedAgents: modal.allowedAgents
+        allowedAgents: modal.allowedAgents,
+        agentLaunch: modal.agentLaunch
       })
       this.state.modal = { type: 'none' }
       this.render()
@@ -1258,14 +1254,14 @@ export class IssueBoardTui {
   }
 }
 
-// Run when executed directly
-const isDirectEntry =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  resolve(process.argv[1]).endsWith('app.ts')
-
-if (isDirectEntry) {
-  const { targetPath, title } = parseTuiCliArgs(process.argv.slice(2))
+if (import.meta.main) {
+  const argv = process.argv.slice(2)
+  // --help works without a TTY, so CI can smoke-test that the module graph loads.
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write('用法: orca-autopilot [项目目录] [--title 名称]\n')
+    process.exit(0)
+  }
+  const { targetPath, title } = parseTuiCliArgs(argv)
   const app = new IssueBoardTui(targetPath, { title })
   app.start()
 }

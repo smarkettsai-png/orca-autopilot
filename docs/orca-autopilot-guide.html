@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orca Autopilot 使用指南</title>
+<style>
+:root {
+	color-scheme: light dark;
+	--bg: light-dark(#fbfbfd, #15171c);
+	--fg: light-dark(#1d2129, #e4e7ee);
+	--muted: light-dark(#5b6270, #9aa3b2);
+	--line: light-dark(#dde1e8, #2c313b);
+	--code-bg: light-dark(#f0f2f6, #20242c);
+	--accent: light-dark(#2357d9, #7aa2ff);
+	--warn-bg: light-dark(#fff6e0, #3a2f12);
+	font-family: system-ui, "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+	line-height: 1.65;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+header, main { max-width: 72rem; margin-inline: auto; padding-inline: 1.25rem; }
+header { padding-block: 2rem 0.5rem; }
+h1 { margin: 0; font-size: 1.8rem; }
+header p { margin: 0.25rem 0 0; color: var(--muted); }
+h2 { font-size: 1.3rem; margin-block: 1.5rem 0.5rem; }
+h3 { font-size: 1.05rem; margin-block: 1.25rem 0.25rem; }
+a { color: var(--accent); }
+code, kbd, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.92em; }
+code, kbd { background: var(--code-bg); padding: 0.05em 0.35em; border-radius: 4px; }
+kbd { border: 1px solid var(--line); }
+pre { background: var(--code-bg); padding: 0.75rem 1rem; border-radius: 8px; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; margin-block: 0.5rem 1rem; }
+th, td { border: 1px solid var(--line); padding: 0.4rem 0.6rem; text-align: start; vertical-align: top; }
+th { background: var(--code-bg); }
+.note { background: var(--warn-bg); border-inline-start: 4px solid #d99a00; padding: 0.6rem 0.9rem; border-radius: 6px; }
+.expect { color: var(--muted); }
+
+/* Tabs: single scrolling row, edges fade when more tabs are hidden. */
+@property --fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+.tablist {
+	display: flex;
+	overflow-x: auto;
+	scrollbar-width: none;
+	scroll-snap-type: inline proximity;
+	--fade-size: 3rem;
+	scroll-padding-inline: var(--fade-size);
+	border-block-end: 1px solid var(--line);
+	position: sticky;
+	top: 0;
+	background: var(--bg);
+	z-index: 1;
+	mask:
+		linear-gradient(black, black) no-clip subtract,
+		linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+		linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+	animation: reveal-fade-start linear both, hide-fade-end linear both;
+	animation-timeline: scroll(self inline);
+	animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+}
+@keyframes reveal-fade-start { to { --fade-start: var(--fade-size); } }
+@keyframes hide-fade-end { from { --fade-end: var(--fade-size); } }
+[role="tab"] {
+	flex: none;
+	scroll-snap-align: start;
+	position: relative;
+	font: inherit;
+	color: var(--muted);
+	background: none;
+	border: 0;
+	padding: 0.7rem 1rem;
+	cursor: pointer;
+}
+[role="tab"]:hover { color: var(--fg); }
+[role="tab"][aria-selected="true"] {
+	color: var(--accent);
+	&::after {
+		content: "";
+		position: absolute;
+		inset: auto 0 0;
+		border-block-end: 3px solid var(--accent);
+	}
+}
+/* All panels share one grid cell; spacing lives on .panel-body, not on the panel. */
+.panels { display: grid; }
+.panels > [role="tabpanel"] { grid-area: 1 / 1; min-width: 0; }
+/* hidden=until-found panels still stretch over the shared cell; let clicks reach the visible one. */
+.panels > [role="tabpanel"][hidden] { pointer-events: none; }
+.panel-body { padding-block: 0.5rem 3rem; }
+.diagram {
+	width: 100%;
+	height: 85vh;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+}
+</style>
+</head>
+<body>
+<header>
+	<h1>Orca Autopilot 使用指南</h1>
+	<p>適用 Windows 11 / Linux fork v0.3.0。原始碼：<a href="https://github.com/smarkettsai-png/orca-autopilot">smarkettsai-png/orca-autopilot</a>。</p>
+</header>
+<main>
+<div class="tabs">
+	<div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="使用指南章節">
+		<button type="button" role="tab" id="tab-start" aria-selected="true" focusgroupstart>快速開始</button>
+		<button type="button" role="tab" id="tab-diagram" aria-selected="false">互動架構圖</button>
+		<button type="button" role="tab" id="tab-daily" aria-selected="false">日常操作</button>
+		<button type="button" role="tab" id="tab-loop" aria-selected="false">Autopilot 循環</button>
+		<button type="button" role="tab" id="tab-pi" aria-selected="false">使用 Pi</button>
+		<button type="button" role="tab" id="tab-skills" aria-selected="false">Skill 用法</button>
+		<button type="button" role="tab" id="tab-update" aria-selected="false">更新與移除</button>
+		<button type="button" role="tab" id="tab-ref" aria-selected="false">指令參考</button>
+	</div>
+	<div class="panels">
+
+<!-- 1. Tutorial -->
+<section role="tabpanel" aria-labelledby="tab-start"><div class="panel-body">
+	<h2>裝好控制台並送出第一張 Issue</h2>
+	<p>完成這一頁後，你會在 Orca 狀態列看到 <strong>Autopilot</strong>，並能從終端控制台建立第一張 GitHub Issue。</p>
+
+	<h3>先準備這些工具</h3>
+	<ul>
+		<li>執行中的 Orca，版本 1.4.259 或更新。</li>
+		<li>至少一個 Orca 能啟動的 Agent，例如 Codex、Claude 或 Pi。</li>
+		<li>已登入的 GitHub CLI。用 <code>gh auth status</code> 確認。</li>
+		<li>Python 3.9 或更新。Windows 用 <code>py -3</code> 執行。</li>
+		<li><a href="https://bun.sh">Bun</a>。控制台只支援 Bun。</li>
+	</ul>
+
+	<h3>照順序安裝</h3>
+	<ol>
+		<li>
+			<p>列出 Orca 能啟動的 Agent：</p>
+			<pre><code>orca agent installed</code></pre>
+			<p class="expect">你會看到 <code>claude</code>、<code>codex</code>、<code>pi</code> 這類 ID。之後設定預設 Agent 時填的就是這些 ID。</p>
+		</li>
+		<li>
+			<p>安裝。兩種方式選一種。</p>
+			<p>不想複製原始碼，就用 Orca 原生命令：</p>
+			<pre><code>orca plugin install smarkettsai-png/orca-autopilot</code></pre>
+			<p>已經有原始碼或 Release 完整包，就在該目錄執行安裝程式：</p>
+			<pre><code># Windows
+py -3 scripts/orca-autopilot --install
+# Linux 伺服器（在 Orca relay 終端執行）
+python3 scripts/orca-autopilot --install</code></pre>
+			<p class="expect">成功時會印出 <code>已独立安装运行文件到：…</code>、<code>已安装终端命令：…</code> 與 <code>已自动同步内置 Skill 到：…</code>。</p>
+		</li>
+		<li>
+			<p class="note">核准插件之前先確認你信任這個資料夾。核准後，插件會用你的帳號執行它自己的 Node 程式、讀取本機與 SSH 終端的輸出，也能在終端輸入並執行指令。</p>
+			<p>核准插件。安裝程式詢問時按 <kbd>Enter</kbd>。如果安裝程式改為印出一行 <code>orca plugin install &lt;目錄&gt; --approve &lt;fingerprint&gt;</code>，就照抄那一行執行。</p>
+		</li>
+		<li>
+			<p>確認插件在執行：</p>
+			<pre><code>orca plugin list</code></pre>
+			<p class="expect">清單裡會有 <code>local.issue-autopilot 0.3.0  running</code>。</p>
+		</li>
+		<li>
+			<p>打開控制台。點 Orca 狀態列的 <strong>Autopilot</strong>，或按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>。你也可以在任一專案目錄的終端執行：</p>
+			<pre><code>orca-autopilot</code></pre>
+			<p class="expect">找不到命令時，把 <code>~/.local/bin</code> 加進 <code>PATH</code>。Windows 的位置是 <code>%USERPROFILE%\.local\bin</code>，命令檔是 <code>orca-autopilot.cmd</code>。Git Bash 不會自動補 <code>.cmd</code>，所以在 Git Bash 裡要打 <code>orca-autopilot.cmd</code>。</p>
+		</li>
+		<li>
+			<p>在底部輸入框打一句需求，例如「登入頁在手機上按鈕被切掉」，再按 <kbd>Enter</kbd>。</p>
+			<p class="expect">預設的 <code>✓ handoff</code> 模式會呼叫 <code>github-issue-handoff</code> 查重、套用範本，再建立 Issue。新的 Issue 會出現在 <strong>Issues</strong> 視圖。</p>
+		</li>
+	</ol>
+	<p>裝完後重新開啟你的 Agent 工作階段，讓它載入新的 4 個 Skill。接著到「Autopilot 循環」分頁，讓 Issue 自動被修好。</p>
+</div></section>
+
+<!-- 2. Explanation: interactive diagram -->
+<section role="tabpanel" aria-labelledby="tab-diagram" hidden="until-found"><div class="panel-body">
+	<h2>一張 Issue 從提單到合併經過哪些元件</h2>
+	<p>這張圖畫出使用者、控制台、Orca 排程、Coordinator 與 Worker 之間的觸發關係。點節點可以看每一步做什麼，以及它依賴哪個前一步。</p>
+	<p><a href="orca-autopilot-usage.html" target="_blank">在新分頁開啟架構圖</a></p>
+	<iframe class="diagram" title="Orca Autopilot 使用流程與 Trigger 依賴互動架構圖" loading="lazy" src="orca-autopilot-usage.html"></iframe>
+</div></section>
+
+<!-- 3. How-to: daily use -->
+<section role="tabpanel" aria-labelledby="tab-daily" hidden="until-found"><div class="panel-body">
+	<h2>在控制台處理日常需求</h2>
+
+	<h3>先打開控制台</h3>
+	<p>控制台是一個在終端分頁裡執行的全螢幕畫面，不是網頁，也不是另一個視窗。選一種方式打開：</p>
+	<ul>
+		<li>點 Orca 視窗最下方狀態列的 <strong>Autopilot</strong>。</li>
+		<li>在 Orca 裡按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>。</li>
+		<li>在終端裡先切到專案目錄，再執行 <code>orca-autopilot</code>。在 Git Bash 裡要打完整的 <code>orca-autopilot.cmd</code>。</li>
+	</ul>
+	<p class="expect">前兩種方式會在 Orca 新開一個終端分頁，為目前的專案啟動控制台。控制台管理的是這個專案對應的 GitHub repo。</p>
+
+	<h3>認得畫面上的區塊</h3>
+	<ul>
+		<li><strong>最上方</strong>：Autopilot 狀態徽章。點它可以暫停或恢復自動處理。</li>
+		<li><strong>主區域</strong>：Issue 或 PR 清單。用 <code>/issues</code> 與 <code>/prs</code> 切換。</li>
+		<li><strong>右側</strong>：「待處理」佇列，只放需要你出手的事。</li>
+		<li><strong>最下方</strong>：輸入框。打一句需求按 <kbd>Enter</kbd> 就送出。輸入 <code>/</code> 會列出所有方斜線命令。</li>
+	</ul>
+	<p>要離開控制台，執行 <code>/quit</code>。</p>
+
+	<h3>選擇提單方式</h3>
+	<ul>
+		<li>要 Agent 先查重、套範本再建單，就保持預設的 <code>✓ handoff</code>。</li>
+		<li>要跳過整理、直接建單，就執行 <code>/direct</code>。</li>
+		<li>要在目前分支直接改，不建 Issue，就執行 <code>/local</code>。這個模式不開 worktree，也不做獨立審查。它會直接 commit、rebase、push，並寫入本地直改鎖，避免背景的自動合併跟你的分支分叉。</li>
+	</ul>
+
+	<h3>設定需求類型</h3>
+	<ul>
+		<li>按 <kbd>Shift</kbd>+<kbd>Tab</kbd>，在「新功能」、「修 Bug」與「體驗優化」之間切換。</li>
+		<li>用 <code>/bug</code>、<code>/feature</code> 或 <code>/polish</code> 切換類型。命令後面接描述就直接送出，例如 <code>/bug 登入 API 偶爾逾時</code>。</li>
+	</ul>
+
+	<h3>附加截圖或檔案</h3>
+	<p>把圖片貼進輸入框，或拖入檔案路徑。附件會變成 <code>[Image #1]</code> 或 <code>[File #1]</code>。要移除附件，把游標放在標記後面按 <kbd>Backspace</kbd>，整個標記會一次刪掉。</p>
+
+	<h3>處理「待處理」佇列</h3>
+	<p>右側的「待處理」只放需要你出手的事：Agent 的提問與權限審批、卡住或中斷的任務、待驗收的修改、本地分支分叉，以及 <code>gh</code> 登入失效。每一項都可以直接同意、回覆（可附檔）、重試、放棄或忽略。</p>
+
+	<h3>看進度</h3>
+	<ul>
+		<li><code>/issues</code>：進行中與已完成的 Issue。</li>
+		<li><code>/prs</code>：開啟中與歷史 PR，包含 CI 與衝突狀態。</li>
+		<li><code>/refresh</code>：立刻重新整理。</li>
+	</ul>
+	<p>想省 token，就執行 <code>/lite</code>。背景 Worker 會改成單一工作階段，跳過獨立 Reviewer。</p>
+</div></section>
+
+<!-- 4. How-to: autopilot loop -->
+<section role="tabpanel" aria-labelledby="tab-loop" hidden="until-found"><div class="panel-body">
+	<h2>讓 Issue 自動修到合併</h2>
+	<ol>
+		<li>
+			<p>在 repo 目錄打開控制台，執行 <code>/autopilot</code>。你也可以對 Agent 說「建立 Issue 循環檢查機制」，或用命令列：</p>
+			<pre><code>py -3 ~/.local/share/orca-autopilot/github-issue-autopilot/scripts/autopilot_admin.py install --repo-path /repo/的/絕對路徑 --agent codex</code></pre>
+			<p class="expect">Linux 把 <code>py -3</code> 換成 <code>python3</code>。安裝後，Orca Automation 每 3 分鐘檢查一次。</p>
+		</li>
+		<li>
+			<p>在 GitHub 為要交辦的 Issue 加上 <code>agent-ready</code> 標籤。</p>
+			<p class="expect">Autopilot 會認領符合條件的 Issue，包含啟用前就存在的舊 Issue。最多 3 個任務同時在各自的 Orca 子 worktree 執行，不動你目前的工作樹。</p>
+		</li>
+		<li>
+			<p>如果某張 Issue 要等另一張先完成，在正文寫 <code>Blocked by: #1</code>、<code>Depends on: #1</code> 或 <code>前置依赖: #1</code>。前一張完成前，它會一直等待。互相依賴形成環的 Issue 會被標成 <code>blocked</code>。</p>
+		</li>
+		<li>
+			<p>選擇修完後怎麼發布。安裝時加 <code>--publication</code>：</p>
+			<ul>
+				<li><code>auto-merge</code>（預設）：建 PR、等 CI、squash 合併、關 Issue，再同步本地分支。</li>
+				<li><code>pr-only</code>：只建 PR，由你合併。</li>
+				<li><code>never</code>：不推送，修改留在本機。</li>
+			</ul>
+		</li>
+		<li>
+			<p>如果要求 CI 通過才合併，設定 <code>policy.require_ci: true</code>，並在 <code>policy.required_checks</code> 列出 GitHub 檢查名稱。清單是空的時候，PR 會一直等待。</p>
+		</li>
+	</ol>
+	<p>要暫停循環，執行 <code>/stop</code>，或點控制台頂部的狀態徽章。</p>
+
+	<h3>任務失敗時</h3>
+	<p>任務超過 45 分鐘，或 15 分鐘沒有輸出，Coordinator 會回收它並把修改存成 <code>.patch</code>。合併衝突最多自動解 2 次。仍然失敗的任務會標成 <code>needs-human</code>，出現在「待處理」。</p>
+
+	<p class="note">合併前命令 <code>policy.pre_merge_commands</code> 預設不會帶著你的 GitHub 憑證執行。要啟用，必須同時設定 <code>pre_merge.allow_same_user_credentials: true</code> 與大於 0 的 <code>pre_merge.timeout_seconds</code>。這只是明確授權，不是隔離。</p>
+	<p>Orca Automation 綁定建立它的主機。<code>show</code>、<code>edit</code> 與 <code>remove</code> 都要在同一台主機執行。</p>
+</div></section>
+
+<!-- 5. How-to: Pi -->
+<section role="tabpanel" aria-labelledby="tab-pi" hidden="until-found"><div class="panel-body">
+	<h2>讓 Pi 執行 Issue</h2>
+	<p>Autopilot 派工時只把 Orca 的 Agent ID 交給 Orca，所以 Pi 不需要額外的程式或專屬目錄。</p>
+	<ol>
+		<li>
+			<p>確認 Orca 認得 Pi：</p>
+			<pre><code>orca agent installed</code></pre>
+			<p class="expect">清單裡要有 <code>pi</code> 這一行。</p>
+		</li>
+		<li>
+			<p>把 Pi 設為這個 repo 的預設 Agent。在控制台執行 <code>/agent</code>，選 <code>pi</code>，並把 <code>pi</code> 加進允許清單。按 <kbd>M</kbd> 從 Pi 設定選擇 <code>provider/id</code> 模型。找不到有效的 Pi 設定或選取其他 Agent 時可直接輸入。按 <kbd>E</kbd> 切換 Effort，再按 <kbd>Ctrl+S</kbd> 儲存。用命令列安裝時，改成加 <code>--agent pi --allow-agent pi</code>。要允許多個 Agent，就重複 <code>--allow-agent</code>。</p>
+		</li>
+		<li>
+			<p>只想讓某一張 Issue 交給 Pi，就為它加上 <code>agent:pi</code> 標籤。</p>
+			<p class="expect">如果 <code>pi</code> 不在允許清單，任務會失敗並顯示 <code>agent is not allowed for this repository: pi</code>。一張 Issue 只能有一個 <code>agent:</code> 標籤，有兩個時會顯示 <code>multiple agent labels conflict</code>。</p>
+		</li>
+		<li>
+			<p>開一個新的 Pi 工作階段，或在 Pi 裡執行 <code>/reload</code>。</p>
+			<p class="expect">安裝程式把 4 個 Skill 放進 <code>~/.agents/skills</code>，Pi 從這個目錄載入 Skill。重新載入後，Pi 就能使用 <code>github-issue-handoff</code>、<code>github-issue-repair</code>、<code>github-issue-autopilot</code> 與 <code>github-issue-workflow-update</code>。</p>
+		</li>
+	</ol>
+	<p>要確認整條流程能走通，先開一張小 Issue，加上 <code>agent-ready</code> 與 <code>agent:pi</code>，看它能不能走到 PR。</p>
+</div></section>
+
+<!-- 5b. How-to: skills -->
+<section role="tabpanel" aria-labelledby="tab-skills" hidden="until-found"><div class="panel-body">
+	<h2>在 Agent 對話裡直接使用 4 個 Skill</h2>
+	<p>安裝程式把 4 個 Skill 放進 <code>~/.agents/skills</code>。在 Pi、Claude 或 Codex 的對話框輸入 <code>$skill名稱</code> 加上要給它的內容；也可以輸入 <code>/githu</code> 叫出選單再選。控制台的提單框在背後也是呼叫 <code>github-issue-handoff</code>。</p>
+	<h3>github-issue-handoff：把需求寫成 Issue</h3>
+	<p>給它 repo 網址和一句任務描述。它會查重、套用範本，寫成另一個 Agent 拿到就能直接動手的中文 Issue，再開到 GitHub。</p>
+	<pre><code>$github-issue-handoff https://github.com/owner/repo 調查登入逾時</code></pre>
+	<p class="expect">明確呼叫它，就等於同意開一張 Issue。需求要拆成好幾張時，它會先問你。只想看草稿就說「先給草稿」，它不會送出。</p>
+	<h3>github-issue-repair：修一張 Issue</h3>
+	<p>給 Issue 網址時，它在獨立的 worktree 修改並驗證。給 repo 網址時，只做唯讀分類，不改任何東西。</p>
+	<pre><code>$github-issue-repair https://github.com/owner/repo/issues/123</code></pre>
+	<p class="expect">有兩次確認：開始修改前確認範圍，push 並開 draft PR 前再確認一次。</p>
+	<h3>github-issue-autopilot：設定與管理自動循環</h3>
+	<p>用對話設定或查詢背景循環：指定 repo、Agent、標籤與發布政策，之後可以查狀態，或對某一次嘗試做接受、丟棄、重試。</p>
+	<pre><code>$github-issue-autopilot 幫這個 repo 設定 Issue autopilot，用 pi，發布政策停在 PR</code></pre>
+	<p class="expect">說「接受」會在本機合併那次修改並關閉 Issue。設定時明確寫出發布政策，就不會意外自動合併。</p>
+	<h3>github-issue-workflow-update：更新這 4 個 Skill</h3>
+	<p>檢查或安裝最新穩定版，並更新 Autopilot 的執行環境。用法見「更新與移除」。</p>
+	<p class="expect">更新會覆蓋你在本機對這 4 個 Skill 做的修改。要保留的話，先把 <code>~/.agents/skills/github-issue-*</code> 複製到別處。</p>
+</div></section>
+
+<!-- 6. How-to: update and remove -->
+<section role="tabpanel" aria-labelledby="tab-update" hidden="until-found"><div class="panel-body">
+	<h2>更新、清理與移除</h2>
+
+	<h3>更新全部元件</h3>
+	<pre><code>orca-autopilot update</code></pre>
+	<p>這行命令從最新的穩定 Release 下載，先驗證 SHA-256 與 attestation，再更新執行檔、CLI、4 個 Skill、Orca 插件，以及已安裝 repo 的 Autopilot runtime。更新不會在背景自動執行。要從本機原始碼同步，改用 <code>orca-autopilot update --from /repo/的/路徑</code>。</p>
+
+	<h3>只檢查或更新 Skill</h3>
+	<p>在 Agent 對話中執行：</p>
+	<pre><code>$github-issue-workflow-update 檢查 issue-workflow 更新
+$github-issue-workflow-update 更新 issue-workflow</code></pre>
+	<p>檢查是唯讀的。更新失敗時會自動還原，設定、SQLite 帳本、日誌與 worktree 都會保留。</p>
+
+	<h3>手動驗證 Release 檔案</h3>
+	<pre><code>gh attestation verify github-issue-workflow-full-vX.Y.Z.tar.gz --repo smarkettsai-png/orca-autopilot --signer-workflow smarkettsai-png/orca-autopilot/.github/workflows/release.yml</code></pre>
+
+	<h3>清理舊的 worktree</h3>
+	<p>刪除超過 24 小時的失敗或放棄的 worktree。<code>.patch</code> 備份會保留。</p>
+	<pre><code>py -3 ~/.local/share/orca-autopilot/github-issue-autopilot/scripts/autopilot_admin.py prune --repo-path /repo/的/絕對路徑 --older-than-hours 24</code></pre>
+
+	<h3>從 repo 移除 Autopilot</h3>
+	<p class="note">刪除本機 repo 或移除 Orca 專案之前，先結清未完成的任務。<code>uninstall</code> 遇到未完成的任務會拒絕執行。</p>
+	<ol>
+		<li>停止循環：<code>autopilot_admin.py stop --repository owner/repo</code></li>
+		<li>放棄未完成的任務：<code>autopilot_admin.py discard --repo-path /repo/的/絕對路徑 --issue-url URL</code></li>
+		<li>移除：<code>autopilot_admin.py uninstall --repository-id REPOSITORY_ID</code></li>
+	</ol>
+	<p><code>uninstall</code> 會把設定、SQLite 帳本、日誌與 runtime 副本封存到 <code>~/.local/state/github-issue-autopilot/archives/</code>，不會刪除你的 repo。</p>
+
+	<h3>移除 Orca 插件</h3>
+	<pre><code>orca plugin uninstall local.issue-autopilot</code></pre>
+</div></section>
+
+<!-- 7. Reference -->
+<section role="tabpanel" aria-labelledby="tab-ref" hidden="until-found"><div class="panel-body">
+	<h2>指令參考</h2>
+
+	<h3>控制台按鍵與斜線命令</h3>
+	<table>
+		<thead><tr><th>按鍵或命令</th><th>作用</th></tr></thead>
+		<tbody>
+			<tr><td><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>送出需求 / 換行</td></tr>
+			<tr><td><kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>切換 Issue 類型：新功能、修 Bug、體驗優化</td></tr>
+			<tr><td>貼上或拖入檔案路徑</td><td>附加圖片或檔案，產生 <code>[Image #1]</code> 或 <code>[File #1]</code></td></tr>
+			<tr><td><code>/bug</code> <code>/feature</code> <code>/polish</code></td><td>切換類型；後面接描述時直接送出</td></tr>
+			<tr><td><code>/handoff</code> <code>/direct</code> <code>/local</code></td><td>Skill 規範提單、直接建單、本地直改</td></tr>
+			<tr><td><code>/lite</code></td><td>切換背景單一工作階段模式（<code>/lite on</code>、<code>/lite off</code>）</td></tr>
+			<tr><td><code>/agent</code></td><td>設定預設 Agent、允許的 <code>agent:&lt;id&gt;</code> 清單，以及各 Agent 的啟動模型與 Effort</td></tr>
+			<tr><td><code>/autopilot</code> <code>/stop</code></td><td>開啟或暫停目前 repo 的自動循環</td></tr>
+			<tr><td><code>/title</code></td><td>設定終端分頁名稱；留空恢復 <code>Autopilot</code>。啟動參數 <code>--title</code> 效果相同</td></tr>
+			<tr><td><code>/issues</code> <code>/prs</code> <code>/refresh</code> <code>/quit</code></td><td>切換視圖、重新整理、離開</td></tr>
+		</tbody>
+	</table>
+
+	<h3>安裝程式參數（<code>scripts/orca-autopilot</code>）</h3>
+	<table>
+		<thead><tr><th>參數</th><th>作用</th></tr></thead>
+		<tbody>
+			<tr><td><code>--install</code></td><td>安裝執行檔、CLI、Skill 與 Orca 插件</td></tr>
+			<tr><td><code>--update</code></td><td>同 <code>orca-autopilot update</code></td></tr>
+			<tr><td><code>--dev</code></td><td>直接連結目前原始碼目錄，用 <code>orca plugin dev load</code> 載入插件</td></tr>
+			<tr><td><code>--no-plugin</code></td><td>跳過 Orca 插件</td></tr>
+			<tr><td><code>--no-skills</code></td><td>跳過內建 Skill</td></tr>
+			<tr><td><code>--no-refresh-runtimes</code></td><td>不更新已安裝 repo 的 Autopilot runtime</td></tr>
+			<tr><td><code>--install-dir</code> <code>--bin-dir</code> <code>--skills-dir</code></td><td>自訂安裝位置</td></tr>
+		</tbody>
+	</table>
+
+	<h3><code>autopilot_admin.py</code> 子命令</h3>
+	<table>
+		<thead><tr><th>子命令</th><th>作用</th></tr></thead>
+		<tbody>
+			<tr><td><code>install</code></td><td>為 repo 安裝循環。主要參數：<code>--repo-path</code>、<code>--agent</code>（預設 <code>codex</code>）、<code>--allow-agent</code>（可重複）、<code>--label</code>（預設 <code>agent-ready</code>）、<code>--publication</code>、<code>--worker-mode lite</code></td></tr>
+			<tr><td><code>list</code></td><td>列出已安裝的 repo</td></tr>
+			<tr><td><code>doctor</code></td><td>唯讀健康檢查</td></tr>
+			<tr><td><code>prune</code></td><td>刪除舊的失敗或放棄的 worktree，保留 <code>.patch</code></td></tr>
+			<tr><td><code>stop</code></td><td>停止 repo 的循環</td></tr>
+			<tr><td><code>discard</code></td><td>放棄一張 Issue 的任務</td></tr>
+			<tr><td><code>uninstall</code></td><td>封存並移除 repo 的循環；有未完成任務時拒絕執行</td></tr>
+		</tbody>
+	</table>
+
+	<h3>平台差異</h3>
+	<table>
+		<thead><tr><th>項目</th><th>Windows 11</th><th>Linux 伺服器</th></tr></thead>
+		<tbody>
+			<tr><td>Orca CLI</td><td><code>orca</code></td><td><code>orca-ide</code></td></tr>
+			<tr><td>覆寫 CLI 名稱</td><td colspan="2">環境變數 <code>ORCA_CLI_COMMAND</code></td></tr>
+			<tr><td>Python</td><td><code>py -3</code></td><td><code>python3</code></td></tr>
+			<tr><td>安裝位置</td><td colspan="2">Linux 在 Orca SSH relay 終端安裝與執行；Windows 端的狀態列與控制台讀取遠端工作區</td></tr>
+			<tr><td>控制台執行環境</td><td colspan="2">只支援 Bun</td></tr>
+		</tbody>
+	</table>
+
+	<h3>檔案位置</h3>
+	<table>
+		<thead><tr><th>內容</th><th>路徑</th></tr></thead>
+		<tbody>
+			<tr><td>執行檔</td><td><code>~/.local/share/orca-autopilot/</code></td></tr>
+			<tr><td>CLI</td><td><code>~/.local/bin/orca-autopilot</code>（Windows 為 <code>.cmd</code>），相容別名 <code>orca-board</code></td></tr>
+			<tr><td>Skill</td><td><code>~/.claude/skills</code>、<code>~/.codex/skills</code>、<code>~/.agents/skills</code>、<code>~/.gemini/antigravity-cli/skills</code></td></tr>
+			<tr><td>狀態、帳本與封存</td><td><code>~/.local/state/github-issue-autopilot/</code></td></tr>
+			<tr><td>插件 ID</td><td><code>local.issue-autopilot</code></td></tr>
+		</tbody>
+	</table>
+</div></section>
+
+	</div>
+</div>
+</main>
+<script>
+const tablist = document.querySelector('[role="tablist"]');
+const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+const panels = tabs.map(tab => document.querySelector(`[aria-labelledby="${tab.id}"]`));
+// focusgroup handles arrow keys natively; older browsers get a small roving-tabindex fallback.
+const native = Object.hasOwn(HTMLElement.prototype, 'focusGroup');
+
+function select(tab) {
+	tabs.forEach((t, i) => {
+		const on = t === tab;
+		t.ariaSelected = String(on);
+		t.toggleAttribute('focusgroupstart', on);
+		if (!native) t.tabIndex = on ? 0 : -1;
+		panels[i].hidden = on ? false : 'until-found';
+	});
+	tab.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+}
+
+tablist.addEventListener('click', e => {
+	const tab = e.target.closest('[role="tab"]');
+	if (tab) select(tab);
+});
+// Selection follows focus.
+tablist.addEventListener('focusin', e => {
+	if (e.target.matches('[role="tab"]') && e.target.ariaSelected !== 'true') select(e.target);
+});
+// Find-in-page revealed a hidden panel: select its tab.
+panels.forEach((panel, i) => panel.addEventListener('beforematch', () => select(tabs[i])));
+
+if (!native) {
+	tabs.forEach(t => { t.tabIndex = t.ariaSelected === 'true' ? 0 : -1; });
+	tablist.addEventListener('keydown', e => {
+		const i = tabs.indexOf(document.activeElement);
+		if (i < 0) return;
+		const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+		if (next === undefined) return;
+		e.preventDefault();
+		tabs[(next + tabs.length) % tabs.length].focus();
+	});
+}
+</script>
+</body>
+</html>
