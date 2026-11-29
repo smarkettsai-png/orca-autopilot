@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import test from 'node:test'
+import { basename, join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test, { after, before } from 'node:test'
 import type { BoardSnapshot, SavedAttachment } from '../protocol'
+import { fakeOrcaRunner } from '../test-support/fake-orca'
 import {
   appendInlineAttachment,
   backspaceWithInlineAttachments,
@@ -30,12 +32,12 @@ import {
 } from '../board-data'
 import {
   attachLocalFilePaths,
-  captureClipboardAttachments,
   collectOrcaAgentState,
   detectAutopilotRunning,
   formatDefaultTerminalTitle,
   formatOscTitleSequence,
   loadBoardSnapshot,
+  openUrlInBrowser,
   parseAgentLaunchResult,
   parseLocalFilePaths,
   sanitizeTerminalTitle,
@@ -65,11 +67,130 @@ import {
   wrapTextToWidth
 } from './screen'
 
+let sandboxRoot: string
+const isolatedEnvironment = ['GITHUB_ISSUE_AUTOPILOT_STATE_ROOT', 'ORCA_TERMINAL_HANDLE'] as const
+const previousEnvironment = new Map(isolatedEnvironment.map((key) => [key, process.env[key]]))
+
+before(() => {
+  sandboxRoot = mkdtempSync(join(tmpdir(), 'orca-tui-tests-'))
+  process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT = join(sandboxRoot, 'state')
+  delete process.env.ORCA_TERMINAL_HANDLE
+})
+
+after(() => {
+  for (const [key, value] of previousEnvironment) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  rmSync(sandboxRoot, { recursive: true, force: true })
+})
+
+test('snapshot runs git only for start target', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'orca-tui-snapshot-'))
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }))
+  const repo = join(sandbox, 'repo')
+  const target = join(repo, 'subdirectory')
+  const other = join(sandbox, 'other')
+  mkdirSync(target, { recursive: true })
+  const pending = new Map<string, PendingHandoff>([['other', {
+    terminalId: 'other', repoPath: other, title: 'Other workspace', agent: 'codex',
+    startedAt: new Date(0).toISOString(), startedMs: 0
+  }]])
+  const calls: string[][] = []
+  const runner: CommandRunner = async (cmd, args) => {
+    if (cmd === 'git') {
+      calls.push(args)
+      if (args.includes('--show-toplevel')) return commandResult(repo)
+      if (args.includes('get-url')) return commandResult('https://github.com/acme/demo.git')
+    }
+    if (cmd === 'gh') return commandResult('[]')
+    return { stdout: '', stderr: '', exitCode: 1 }
+  }
+  assert.equal((await loadBoardSnapshot(target, pending, runner)).repoPath, repo)
+  assert.ok(calls.length >= 3)
+  for (const args of calls) assert.deepEqual(args.slice(0, 4), ['-c', 'core.fsmonitor=false', '-C', target])
+})
+
+function commandResult(stdout: string) {
+  return { stdout, stderr: '', exitCode: 0 }
+}
+
+function projectAgentRunner(
+  agents: Array<{ terminalId: string; worktreeId?: string; repo?: string }>,
+  terminals: Array<{ handle: string; worktreePath?: string; worktreeId?: string }>
+) {
+  return fakeOrcaRunner([
+    { cmd: 'orca', args: ['agent', 'list', '--json'], result: commandResult(JSON.stringify({ result: { agents } })) },
+    { cmd: 'orca', args: ['terminal', 'list', '--json'], result: commandResult(JSON.stringify({ result: { terminals } })) }
+  ])
+}
+
+test('remote-style posix path not resolved locally', async () => {
+  const target = '/srv/remote/demo'
+  const runner = projectAgentRunner(
+    [{ terminalId: 'remote' }, { terminalId: 'relative' }],
+    [{ handle: 'remote', worktreePath: target }, { handle: 'relative', worktreePath: relative(process.cwd(), target) }]
+  )
+  assert.deepEqual((await collectOrcaAgentState(target, runner)).allAgents.map((agent) => agent.handle), ['remote'])
+  if (process.platform === 'win32') {
+    const noCommands = fakeOrcaRunner([])
+    await assert.rejects(loadBoardSnapshot(target, new Map(), noCommands), /path local to this Orca runtime/)
+    assert.equal(noCommands.calls.length, 0)
+  }
+})
+
+test('terminal match prefers id over basename', async () => {
+  const target = '/srv/one/demo'
+  const runner = projectAgentRunner(
+    [{ terminalId: 'right', worktreeId: 'workspace-one' }, { terminalId: 'wrong', worktreeId: 'workspace-two', repo: 'demo' }],
+    [{ handle: 'anchor', worktreeId: 'workspace-one', worktreePath: target }, { handle: 'wrong', worktreeId: 'workspace-two', worktreePath: '/srv/two/demo' }]
+  )
+  assert.deepEqual((await collectOrcaAgentState(target, runner)).allAgents.map((agent) => agent.handle), ['right'])
+})
+
+test('mixed D:\\ and D:/ match', async () => {
+  const runner = projectAgentRunner([{ terminalId: 'right' }], [{ handle: 'right', worktreePath: 'D:\\Orca\\Demo' }])
+  assert.deepEqual((await collectOrcaAgentState('d:/orca/demo', runner)).allAgents.map((agent) => agent.handle), ['right'])
+})
+
+test('direct issue input has no local path', async () => {
+  const path = 'D:\\private\\user\\shot.png'
+  const repoArgs = ['--repo', 'acme/demo']
+  const expectedBody = [
+    '## 任务类型', '新功能需求', '',
+    '## 期望效果', 'The demo fails.', '',
+    '## 验收标准',
+    '- [ ] 实现上述期望效果，且不破坏现有正常功能',
+    '- [ ] 完成后在总结中用简洁的非技术语言说明改动与验证结果', '',
+    '## 附件', '- [截图] shot.png (3 B)'
+  ].join('\n')
+  const runner = fakeOrcaRunner([
+    { cmd: 'gh', args: ['label', 'create', 'agent-ready', '--color', '0E8A16', '--description', 'Ready for automated agent execution', ...repoArgs], result: commandResult('') },
+    { cmd: 'gh', args: ['issue', 'create', '--title', 'Fix demo', '--body', expectedBody, '--label', 'agent-ready', ...repoArgs], result: commandResult('https://github.com/acme/demo/issues/8') }
+  ])
+  const result = await submitIssueFromTui({
+    repoPath: tmpdir(), repository: 'acme/demo', autopilotInstalled: false,
+    defaultAgent: null, mode: 'direct', kind: 'feature', title: 'Fix demo', details: 'The demo fails.',
+    savedAttachments: [{ name: 'shot.png', size: 3, mimeType: 'image/png', path }], pendingHandoffs: new Map(), runner
+  })
+  assert.equal(result.issueNumber, 8)
+  assert.equal(result.savedAttachments[0]?.path, path)
+  assert.ok(runner.calls.every((call) => call.args.every((arg) => !arg.includes(path))))
+})
+
+test('windows opens url via rundll32', async () => {
+  const url = 'https://github.com/acme/demo/issues/8'
+  const runner = fakeOrcaRunner([{ cmd: 'rundll32', args: ['url.dll,FileProtocolHandler', url], result: commandResult('') }])
+  await openUrlInBrowser(url, runner, 'win32')
+  await assert.rejects(openUrlInBrowser('file:///private/demo', runner, 'win32'), /HTTP or HTTPS/)
+  assert.equal(runner.calls.length, 1)
+})
+
 function makeSampleSnapshot(): BoardSnapshot {
   return {
     projectName: 'demo-app',
     repository: 'acme/demo-app',
-    repoPath: '/tmp/demo-app',
+    repoPath: join(sandboxRoot, 'demo-app'),
     autopilotInstalled: true,
     autopilotRunning: true,
     defaultAgent: 'codex',
@@ -188,10 +309,10 @@ test('InputParser parses SGR 1006 mouse clicks and wheel events', () => {
 
 test('InputParser parses bracketed paste split across chunks', () => {
   const parser = new InputParser()
-  const e1 = parser.feed('\x1b[200~/tmp/demo')
+  const e1 = parser.feed('\x1b[200~/fixtures/demo')
   const e2 = parser.feed(' shot.png\x1b[201~')
   assert.deepEqual(e1, [])
-  assert.deepEqual(e2, [{ type: 'paste', text: '/tmp/demo shot.png' }])
+  assert.deepEqual(e2, [{ type: 'paste', text: '/fixtures/demo shot.png' }])
 })
 
 test('InputParser parses arrow keys, shift+enter, shift+tab, ctrl shortcuts and CJK text', () => {
@@ -282,19 +403,19 @@ test('inline attachment tokens support insertion, atomic Backspace, click remova
     name: 'orca-paste-1.png',
     mimeType: 'image/png',
     size: 1024,
-    path: '/tmp/orca-paste-1.png'
+    path: join(sandboxRoot, 'orca-paste-1.png')
   }
   const pdf2: SavedAttachment = {
     name: 'spec.pdf',
     mimeType: 'application/pdf',
     size: 2048,
-    path: '/tmp/spec.pdf'
+    path: join(sandboxRoot, 'spec.pdf')
   }
   const img3: SavedAttachment = {
     name: 'orca-paste-3.png',
     mimeType: 'image/png',
     size: 512,
-    path: '/tmp/orca-paste-3.png'
+    path: join(sandboxRoot, 'orca-paste-3.png')
   }
 
   // Insert into empty text -> [Image #1]
@@ -354,7 +475,7 @@ test('renderTui keeps inline [Image #1] on a single composer line without duplic
     name: 'orca-paste-123.png',
     mimeType: 'image/png',
     size: 4096,
-    path: '/tmp/orca-paste-123.png'
+    path: join(sandboxRoot, 'orca-paste-123.png')
   }
   const inserted = appendInlineAttachment('修复这个界面', [], saved)
   const state = makeBaseState(inserted.text)
@@ -412,7 +533,7 @@ test('Codex-style footer defaults to handoff and switches distinct labels/styles
   assert.equal(nextSubmitMode('local'), 'handoff')
 
   // IssueBoardTui initializes with 'handoff' by default
-  const app = new IssueBoardTui('/tmp/demo-app', { writeOutput: () => {} })
+  const app = new IssueBoardTui(join(sandboxRoot, 'demo-app'), { writeOutput: () => {} })
   const initialComposer = (app as unknown as { state: TuiState }).state.composer
   assert.equal(initialComposer.mode, 'handoff')
 
@@ -591,7 +712,7 @@ test('extractTerminalQuestion strips CLI chrome and handoff issue detection matc
 })
 
 test('collectOrcaAgentState resolves real term_ handle via paneKey and surfaces handoff questions when agent stops in done state', async () => {
-  const repoPath = '/tmp/demo-handoff-repo'
+  const repoPath = join(sandboxRoot, 'demo-handoff-repo')
   const nowMs = Date.now()
   const startedMs = nowMs - 60_000 // Past 25s boot grace window!
 
@@ -841,7 +962,7 @@ test('resolveMainRowUrl and resolveSelectedMainRowAction handle issues, PRs, emp
 
 test('IssueBoardTui opens selected Issue/PR directly in browser on Enter or second click without detail modal', () => {
   const openedUrls: string[] = []
-  const tui = new IssueBoardTui('/tmp/demo-app', {
+  const tui = new IssueBoardTui(join(sandboxRoot, 'demo-app'), {
     openUrl: (url) => {
       openedUrls.push(url)
     },
@@ -928,25 +1049,26 @@ test('IssueBoardTui opens selected Issue/PR directly in browser on Enter or seco
   assert.equal(internal.state.modal.type, 'none')
 
   // 7. Settings and reply modals remain functional and close on Escape
+  const currentModalType = () => internal.state.modal.type
   internal.dispatchAction('open-settings')
-  assert.equal(internal.state.modal.type, 'settings')
+  assert.equal(currentModalType(), 'settings')
   const settingsBuf = renderTui(internal.state, 110, 30)
   assert.equal(settingsBuf.hitBoxes.some((h) => h.action === 'settings-save'), true)
   internal.handleEvent({ type: 'key', key: 'escape', raw: '\x1b' })
-  assert.equal(internal.state.modal.type, 'none')
+  assert.equal(currentModalType(), 'none')
 
   const qItem = snap.needsYou[0]
   assert.equal(qItem?.kind, 'agent-question')
   internal.dispatchAction('open-reply', qItem)
-  assert.equal(internal.state.modal.type, 'reply')
+  assert.equal(currentModalType(), 'reply')
   const replyBuf = renderTui(internal.state, 110, 30)
   assert.equal(replyBuf.hitBoxes.some((h) => h.action === 'reply-submit'), true)
   internal.handleEvent({ type: 'key', key: 'escape', raw: '\x1b' })
-  assert.equal(internal.state.modal.type, 'none')
+  assert.equal(currentModalType(), 'none')
 })
 
 test('loadBoardSnapshot surfaces handoff unexpected exit, handoff stall, and system-alert rendering', async () => {
-  const repoPath = '/tmp/demo-fallback-repo'
+  const repoPath = join(sandboxRoot, 'demo-fallback-repo')
   const nowMs = Date.parse('2026-11-26T17:30:00Z')
   const startedMs = nowMs - 12 * 60_000
 
@@ -1195,17 +1317,6 @@ test('renderTui positions native cursor in reply modal and hides cursor in non-e
   }
   const settingsBuf = renderTui(settingsState, 100, 30)
   assert.equal(settingsBuf.cursor, null)
-
-  // Detail modal hides cursor
-  const detailState = makeBaseState('')
-  detailState.modal = {
-    type: 'detail',
-    title: '#12 支持终端鼠标点击',
-    subtitle: '状态：处理中',
-    body: '详情内容'
-  }
-  const detailBuf = renderTui(detailState, 100, 30)
-  assert.equal(detailBuf.cursor, null)
 })
 
 test('ScreenBuffer diffOutput keeps cursor accurate across partial updates, unchanged frames, and cursor-only changes', () => {
@@ -1328,9 +1439,9 @@ test('IssueBoardTui emits atomic synchronized frames on initial render and keeps
       initialCursor.x + stringDisplayWidth('[Image #1]')
     )
 
-    // 3. Error notice on footer (e.g. Ctrl+V when clipboard has no image) updates only footer safely with CSI K
+    // 3. An attachment error updates only the footer safely with CSI K.
     chunks.length = 0
-    internal.showError('剪贴板中未检测到截图')
+    internal.showError('附件超過大小限制')
     assert.equal(chunks.length, 1)
     assert.ok(chunks[0].startsWith(ANSI.syncStart))
     assert.ok(chunks[0].endsWith(ANSI.syncEnd))
@@ -1412,7 +1523,7 @@ test('parseAgentLaunchResult handles modern outcome.handle, nested launch.outcom
 })
 
 test('handoff tracking avoids false exit alert for outcome.handle launches, synthetic fallback adoption, and transient Orca CLI errors', async () => {
-  const repoPath = '/tmp/demo-handoff-tracking'
+  const repoPath = join(sandboxRoot, 'demo-handoff-tracking')
   const pendingHandoffs = new Map<string, PendingHandoff>()
   const launchedHandle = 'term_live_handoff'
   const launchedPaneKey = 'tab-live:leaf-live'
@@ -1626,11 +1737,11 @@ test('stop slash command and header autopilot toggle button hitboxes', () => {
 
 test('detectAutopilotRunning and stopAutopilot call orca automation and admin stop', async () => {
   const baseConfig = {
-    configPath: '/tmp/autopilot.json',
-    dbPath: '/tmp/state.sqlite3',
+    configPath: join(sandboxRoot, 'autopilot.json'),
+    dbPath: join(sandboxRoot, 'state.sqlite3'),
     repository: 'acme/demo-app',
-    repoPath: '/tmp/demo-app',
-    runtimeAdminPath: '/tmp/autopilot_admin.py',
+    repoPath: join(sandboxRoot, 'demo-app'),
+    runtimeAdminPath: join(sandboxRoot, 'autopilot_admin.py'),
     defaultAgent: 'codex',
     allowedAgents: ['codex'],
     label: 'agent-ready',
@@ -1675,13 +1786,16 @@ test('detectAutopilotRunning and stopAutopilot call orca automation and admin st
     calls.push({ cmd, args })
     return { exitCode: 0, stdout: '{"status":"stopped"}', stderr: '' }
   }
-  const msg = await stopAutopilot({ repoPath: '/tmp/demo-app', runner: stopRunner })
+  const repoPath = join(sandboxRoot, 'demo-app')
+  const python = join(sandboxRoot, 'fake-python')
+  const flags = process.platform === 'win32' ? ['-3'] : []
+  const msg = await stopAutopilot({ repoPath, runner: stopRunner, findExecutable: () => python })
   assert.match(msg, /已暂停自动处理循环/)
   assert.equal(calls.length, 1)
-  assert.equal(calls[0]?.cmd, 'python3')
-  assert.equal(calls[0]?.args[1], 'stop')
-  assert.equal(calls[0]?.args[2], '--repo-path')
-  assert.equal(calls[0]?.args[3], '/tmp/demo-app')
+  assert.equal(calls[0]?.cmd, python)
+  assert.deepEqual(calls[0]?.args.slice(0, flags.length), flags)
+  assert.equal(basename(calls[0].args[flags.length]), 'autopilot_admin.py')
+  assert.deepEqual(calls[0]?.args.slice(flags.length + 1), ['stop', '--repo-path', repoPath])
 })
 
 test('inspectLocalBranchSync and diverged branch alert render one-click sync button and launch agent on conflict', async () => {
@@ -1704,7 +1818,7 @@ test('inspectLocalBranchSync and diverged branch alert render one-click sync but
     return { exitCode: 1, stdout: '', stderr: 'unexpected' }
   }
 
-  const sync = await inspectLocalBranchSync('/tmp/demo-app', divergedRunner)
+  const sync = await inspectLocalBranchSync(join(sandboxRoot, 'demo-app'), divergedRunner)
   assert.deepEqual(sync, {
     branch: 'main',
     ahead: 2,
@@ -1737,7 +1851,7 @@ test('inspectLocalBranchSync and diverged branch alert render one-click sync but
   // Conflict-free clean branch uses deterministic rebase directly without launching an agent
   const rebaseCalls: string[] = []
   const cleanRes = await syncDivergedBranchFromTui({
-    repoPath: '/tmp/demo-app',
+    repoPath: join(sandboxRoot, 'demo-app'),
     syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: false, dirty: false },
     defaultAgent: 'codex',
     runner: async (cmd, args) => {
@@ -1746,12 +1860,12 @@ test('inspectLocalBranchSync and diverged branch alert render one-click sync but
     }
   })
   assert.equal(cleanRes.mode, 'auto-rebase')
-  assert.ok(rebaseCalls.some((c) => c.includes('git -C /tmp/demo-app rebase origin/main')))
+  assert.ok(rebaseCalls.includes(['git', '-C', join(sandboxRoot, 'demo-app'), 'rebase', 'origin/main'].join(' ')))
 
   // Conflicting branch launches an Orca agent to resolve conflicts and push
   const agentCalls: Array<{ cmd: string; args: string[] }> = []
   const conflictRes = await syncDivergedBranchFromTui({
-    repoPath: '/tmp/demo-app',
+    repoPath: join(sandboxRoot, 'demo-app'),
     syncBranch: sync!,
     defaultAgent: 'codex',
     runner: async (cmd, args) => {
@@ -1817,7 +1931,7 @@ test('local direct mode and /lite command render badges, manage lock file, and t
   assert.ok(!featureRowLocal.trimEnd().endsWith('✓'))
 
   // In local mode, cycle-issue-kind is ignored and explicit /bug exits local mode to handoff
-  const localApp = new IssueBoardTui('/tmp/demo-local', { writeOutput: () => {} }) as unknown as {
+  const localApp = new IssueBoardTui(join(sandboxRoot, 'demo-local'), { writeOutput: () => {} }) as unknown as {
     state: TuiState
     dispatchAction: (action: string, payload?: unknown) => void
   }
@@ -1969,7 +2083,7 @@ test('parseTuiCliArgs and /title slash command support custom terminal tab title
 
   const chunks: string[] = []
   const renamedTitles: string[] = []
-  const tui = new IssueBoardTui('/tmp/demo-app', {
+  const tui = new IssueBoardTui(join(sandboxRoot, 'demo-app'), {
     writeOutput: (chunk) => chunks.push(chunk),
     setTerminalTitle: async (title) => {
       renamedTitles.push(title)
@@ -2353,7 +2467,7 @@ test('parseLocalFilePaths and attachLocalFilePaths support multi-file, shell-esc
     assert.deepEqual(parseLocalFilePaths(escapedSingle), [img1])
 
     // file:// URI
-    const fileUri = `file://${encodeURI(img1)}`
+    const fileUri = pathToFileURL(img1).href
     assert.deepEqual(parseLocalFilePaths(fileUri), [img1])
 
     // Multiple quoted paths (including duplicate basenames across directories)
@@ -2379,68 +2493,9 @@ test('parseLocalFilePaths and attachLocalFilePaths support multi-file, shell-esc
   }
 })
 
-test('captureClipboardAttachments handles Finder files, clipboard images, and local path text', async () => {
-  if (process.platform !== 'darwin') return
-  const tmpDir = mkdtempSync(join(tmpdir(), 'orca-tui-clip-attach-'))
-  const stateRoot = join(tmpDir, 'state')
-  const repoPath = join(tmpDir, 'demo-repo')
-  mkdirSync(repoPath, { recursive: true })
-
-  try {
-    const fileA = join(tmpDir, 'spec.pdf')
-    const fileB = join(tmpDir, 'ui.png')
-    writeFileSync(fileA, Buffer.from('%PDF-1.4\nhello'))
-    writeFileSync(fileB, Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 8, 7]))
-
-    // 1. Finder-copied files (multiple)
-    const filesRunner: CommandRunner = async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ kind: 'files', paths: [fileA, fileB] }),
-      stderr: ''
-    })
-    const fromFiles = await captureClipboardAttachments(repoPath, stateRoot, filesRunner)
-    assert.equal(fromFiles.length, 2)
-    assert.equal(fromFiles[0].name, 'spec.pdf')
-    assert.equal(fromFiles[0].mimeType, 'application/pdf')
-    assert.equal(fromFiles[1].name, 'ui.png')
-    assert.equal(fromFiles[1].mimeType, 'image/png')
-    assert.equal(existsSync(fromFiles[0].path), true)
-    assert.equal(existsSync(fromFiles[1].path), true)
-
-    // 2. Clipboard image saved to disk
-    const imgOut = join(tmpDir, 'clip-shot.png')
-    writeFileSync(imgOut, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 1, 1]))
-    const imgRunner: CommandRunner = async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ kind: 'image', path: imgOut }),
-      stderr: ''
-    })
-    const fromImage = await captureClipboardAttachments(repoPath, stateRoot, imgRunner)
-    assert.equal(fromImage.length, 1)
-    assert.equal(fromImage[0].mimeType, 'image/png')
-    assert.equal(fromImage[0].path, imgOut)
-
-    // 3. Clipboard text containing local file path
-    const textRunner: CommandRunner = async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ kind: 'text', text: `'${fileA}'` }),
-      stderr: ''
-    })
-    const fromText = await captureClipboardAttachments(repoPath, stateRoot, textRunner)
-    assert.equal(fromText.length, 1)
-    assert.equal(fromText[0].name, 'spec.pdf')
-
-    // 4. Empty / non-file text returns empty array
-    const emptyRunner: CommandRunner = async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify({ kind: 'text', text: '普通剪贴板文本' }),
-      stderr: ''
-    })
-    const fromEmpty = await captureClipboardAttachments(repoPath, stateRoot, emptyRunner)
-    assert.equal(fromEmpty.length, 0)
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true })
-  }
+test('clipboard-only slash commands are unavailable', () => {
+  assert.deepEqual(filterSlashCommands('/paste'), [])
+  assert.deepEqual(filterSlashCommands('/img'), [])
 })
 
 test('IssueBoardTui preserves inline attachments across multi-file paste and slash command mode switches', () => {

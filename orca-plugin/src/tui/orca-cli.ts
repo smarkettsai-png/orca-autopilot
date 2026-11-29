@@ -3,15 +3,16 @@
 
 import { copyFileSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, join, resolve } from 'node:path'
+import { basename, extname, join, posix, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildAutopilotInstallArgs,
   buildHandoffPrompt,
+  buildIssueBody,
   buildLocalDevPrompt,
   buildSystemHealthAlerts,
-  createAgentReadyIssue,
-  defaultRunner,
+  createDirectIssue,
+  defaultRunner as runCommand,
   extractTerminalQuestion,
   fetchGithubIssuesWithStatus,
   fetchGithubPullRequests,
@@ -34,6 +35,8 @@ import {
   type AutopilotConfigInfo,
   type CommandRunner
 } from '../board-data'
+import { parseRepositorySlug, type DirectIssueInput } from '../issue-input'
+import { openUrlCommand, resolvePythonCommand, SAFE_GIT_FLAGS, samePath, type HostPlatform } from '../platform'
 import type {
   BoardSnapshot,
   BranchSyncStatus,
@@ -50,6 +53,11 @@ const HANDOFF_BOOT_GRACE_MS = 25_000
 const HANDOFF_STALL_TIMEOUT_MS = 10 * 60 * 1000
 const DISCOVERED_HANDOFF_MAX_AGE_MS = 6 * 60 * 60 * 1000
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+
+const defaultRunner: CommandRunner = (cmd, args, options) => {
+  const orcaCommand = process.env.ORCA_CLI_COMMAND?.trim() || (process.platform === 'linux' ? 'orca-ide' : 'orca')
+  return runCommand(cmd === 'orca' ? orcaCommand : cmd, args, options)
+}
 
 export type PendingHandoff = {
   terminalId: string
@@ -85,7 +93,6 @@ type OrcaAgentEntry = {
   state?: string
   worktreeId?: string
   workspace?: string
-  repo?: string
   paneKey?: string
   terminalId?: string
   title?: string
@@ -124,28 +131,21 @@ export type ResolvedOrcaAgent = {
 }
 
 function resolvePluginRootFromTui(): string {
-  try {
-    const fileUrl = import.meta.url
-    if (fileUrl.startsWith('file://')) {
-      // orca-plugin/src/tui/orca-cli.ts -> orca-plugin
-      return resolve(new URL(fileUrl).pathname, '..', '..', '..')
-    }
-  } catch {
-    // ignore
-  }
-  return process.cwd()
+  return fileURLToPath(new URL('../../', import.meta.url))
 }
 
-function matchesProject(
-  entry: { worktreeId?: string; worktreePath?: string; repo?: string },
-  repoPath: string
-): boolean {
-  const normalized = resolve(repoPath)
-  if (entry.worktreePath && resolve(entry.worktreePath) === normalized) return true
-  if (entry.worktreeId && entry.worktreeId.includes(normalized)) return true
-  const projectName = basename(normalized)
-  if (entry.repo && entry.repo === projectName) return true
-  return false
+function usesWindowsPath(path: string): boolean {
+  return win32.parse(path).root.length > 1
+}
+
+function sameWorktreePath(target: string, candidate: string): boolean {
+  return samePath(target, candidate, usesWindowsPath(target) ? 'windows' : 'posix')
+}
+
+function matchesWorktreeId(id: string | undefined, path: string): boolean {
+  if (!id) return false
+  const separator = id.indexOf('::')
+  return separator >= 0 && sameWorktreePath(path, id.slice(separator + 2))
 }
 
 async function readTerminalText(
@@ -276,7 +276,9 @@ export async function collectOrcaAgentState(
   const sessionStates = new Map<string, string>()
   const agentsByKey = new Map<string, ResolvedOrcaAgent>()
   const terminalByHandle = new Map<string, OrcaTerminalEntry>()
+  const allTerminalsByHandle = new Map<string, OrcaTerminalEntry>()
   const terminalByPaneKey = new Map<string, OrcaTerminalEntry>()
+  const workspaceIds = new Set<string>()
   const handoffAgents: ResolvedOrcaAgent[] = []
   const allAgents: ResolvedOrcaAgent[] = []
 
@@ -294,8 +296,14 @@ export async function collectOrcaAgentState(
       }
       const terminals = parsed.result?.terminals || parsed.terminals || []
       for (const term of terminals) {
+        if (term.worktreeId && term.worktreePath && sameWorktreePath(repoPath, term.worktreePath)) {
+          workspaceIds.add(term.worktreeId)
+        }
+      }
+      for (const term of terminals) {
         if (term.handle) {
-          terminalByHandle.set(term.handle, term)
+          allTerminalsByHandle.set(term.handle, term)
+          if (matchesWorkspace(term.worktreeId, term.worktreePath)) terminalByHandle.set(term.handle, term)
         }
         if (term.tabId && term.leafId) {
           terminalByPaneKey.set(`${term.tabId}:${term.leafId}`, term)
@@ -337,13 +345,18 @@ export async function collectOrcaAgentState(
     }
   }
 
+  function matchesWorkspace(id?: string, path?: string): boolean {
+    if (id && workspaceIds.size > 0) return workspaceIds.has(id)
+    if (path) return sameWorktreePath(repoPath, path)
+    return matchesWorktreeId(id, repoPath)
+  }
+
   for (const agent of agents) {
     const matchedTerminal =
-      (agent.terminalId ? terminalByHandle.get(agent.terminalId) : undefined) ||
+      (agent.terminalId ? allTerminalsByHandle.get(agent.terminalId) : undefined) ||
       (agent.paneKey ? terminalByPaneKey.get(agent.paneKey) : undefined)
-    if (!matchesProject(agent, repoPath) && !(matchedTerminal && matchesProject(matchedTerminal, repoPath))) {
-      continue
-    }
+    if (matchedTerminal && !matchesWorkspace(matchedTerminal.worktreeId, matchedTerminal.worktreePath)) continue
+    if (!matchesWorkspace(agent.worktreeId ?? matchedTerminal?.worktreeId, matchedTerminal?.worktreePath)) continue
 
     const handle =
       matchedTerminal?.handle || agent.terminalId || agent.paneKey || agent.orcaSessionId || ''
@@ -466,7 +479,19 @@ export async function loadBoardSnapshot(
 ): Promise<BoardSnapshot> {
   const now = options?.nowMs ?? Date.now()
   const syncedAt = new Date(now).toISOString()
-  const gitInfo = await resolveGitRepository(targetPath, runner)
+  const windowsTarget = usesWindowsPath(targetPath)
+  if ((process.platform === 'win32' && posix.isAbsolute(targetPath) && !windowsTarget) ||
+      (process.platform !== 'win32' && windowsTarget)) {
+    throw new Error('The board target must be a path local to this Orca runtime.')
+  }
+  // Every background git command runs from the directory the user opened.
+  const snapshotRunner: CommandRunner = (cmd, args, options) => {
+    if (cmd !== 'git') return runner(cmd, args, options)
+    const [directoryFlag, , ...gitArgs] = args
+    if (directoryFlag !== '-C') throw new Error('A board git command must use the start target.')
+    return runner(cmd, [...SAFE_GIT_FLAGS, '-C', targetPath, ...gitArgs], options)
+  }
+  const gitInfo = await resolveGitRepository(targetPath, snapshotRunner)
   const repoPath = gitInfo.rootPath
   const repository = gitInfo.repository
   const autopilot = findAutopilotConfigForRepo(repoPath, repository)
@@ -479,7 +504,7 @@ export async function loadBoardSnapshot(
       collectOrcaAgentState(repoPath, runner),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
-      inspectLocalBranchSync(repoPath, runner)
+      inspectLocalBranchSync(repoPath, snapshotRunner)
     ])
   const githubIssues = ghResult.issues
 
@@ -583,7 +608,7 @@ export async function loadBoardSnapshot(
   }
 
   for (const [terminalId, entry] of pendingHandoffs.entries()) {
-    if (entry.repoPath !== repoPath) continue
+    if (!sameWorktreePath(repoPath, entry.repoPath)) continue
     if (entry.exitedWithoutIssue) {
       if (entry.sessionKind === 'local') {
         pushLocalExitAlert(terminalId, entry)
@@ -628,7 +653,7 @@ export async function loadBoardSnapshot(
         (a) =>
           a.terminalConnected &&
           !isHandoffSessionTitle(a.title) &&
-          (!a.worktreePath || resolve(a.worktreePath) === resolve(repoPath)) &&
+          (!a.worktreePath || sameWorktreePath(repoPath, a.worktreePath)) &&
           a.updatedAt >= entry.startedMs - 5_000 &&
           !handledHandoffKeys.has(a.handle) &&
           !(a.paneKey && handledHandoffKeys.has(a.paneKey)) &&
@@ -1077,14 +1102,11 @@ export async function loadBoardSnapshot(
     (r) => r.status === 'running' || r.status === 'claimed' || r.attempt_status === 'running'
   )
   const matchActiveRepairRow = (agent: ResolvedOrcaAgent) =>
-    activeRepairRows.find(
-      (r) =>
-        (r.orca_worktree_id && agent.worktreeId && r.orca_worktree_id === agent.worktreeId) ||
-        (r.worktree_path &&
-          agent.worktreePath &&
-          resolve(r.worktree_path) === resolve(agent.worktreePath)) ||
-        agent.title.includes(`#${r.issue_number}`)
-    )
+    activeRepairRows.find((row) => {
+      if (row.orca_worktree_id && agent.worktreeId) return row.orca_worktree_id === agent.worktreeId
+      if (row.worktree_path && agent.worktreePath) return sameWorktreePath(row.worktree_path, agent.worktreePath)
+      return agent.title.includes(`#${row.issue_number}`)
+    })
 
   if (activeRepairRows.length > 0) {
     for (const agent of agentState.allAgents) {
@@ -1121,8 +1143,7 @@ export async function loadBoardSnapshot(
     }
   }
 
-  // Also discover manually launched local Agent sessions in the primary repoPath
-  const normalizedRepoPath = resolve(repoPath)
+  // Also discover manually launched local Agent sessions in the primary repoPath.
   for (const agent of agentState.allAgents) {
     if (!agent.terminalConnected) continue
     if (
@@ -1134,7 +1155,7 @@ export async function loadBoardSnapshot(
     }
     if (isHandoffSessionTitle(agent.title)) continue
     if (matchActiveRepairRow(agent)) continue
-    if (agent.worktreePath && resolve(agent.worktreePath) !== normalizedRepoPath) continue
+    if (agent.worktreePath && !sameWorktreePath(repoPath, agent.worktreePath)) continue
     if (now - agent.updatedAt > DISCOVERED_HANDOFF_MAX_AGE_MS) continue
 
     const effectiveHandle = agent.handle
@@ -1405,30 +1426,20 @@ export async function submitIssueFromTui(params: {
   }
 
   if (params.mode === 'direct') {
-    // Reuse direct creator; attachments are already saved on disk so embed their paths in details
-    const extraLines =
-      savedAttachments.length > 0
-        ? [
-            params.details?.trim() || '',
-            '',
-            '本地附件路径：',
-            ...savedAttachments.map((a) => `- ${a.path} (${a.name})`)
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : params.details
-    const res = await createAgentReadyIssue(
-      {
-        repoPath: params.repoPath,
-        mode: 'direct',
-        kind: params.kind,
-        title,
-        details: extraLines,
-        followUpOf: params.followUpOf
-      },
-      runner
-    )
-    return { ...res, savedAttachments }
+    let repository = params.repository
+    if (!repository) {
+      const gitInfo = await resolveGitRepository(params.repoPath, runner)
+      repository = gitInfo.repository
+    }
+    const input: DirectIssueInput = {
+      repository: parseRepositorySlug(repository ?? ''),
+      title,
+      body: buildIssueBody(params.kind, title, params.details, params.followUpOf),
+      labels: ['agent-ready'],
+      attachments: savedAttachments.map(({ name, size, mimeType }) => ({ name, sizeBytes: size, mime: mimeType }))
+    }
+    const result = await createDirectIssue(input, runner)
+    return { ...result, savedAttachments }
   }
 
   const pluginRoot = resolvePluginRootFromTui()
@@ -1528,6 +1539,17 @@ export async function replyToAgentTerminal(
   }
 }
 
+function runPython(
+  runner: CommandRunner,
+  args: string[],
+  options?: Parameters<CommandRunner>[2],
+  findExecutable?: Parameters<typeof resolvePythonCommand>[0]
+) {
+  const { which } = Bun
+  const [python, ...flags] = resolvePythonCommand(findExecutable ?? which)
+  return runner(python, [...flags, ...args], options)
+}
+
 export async function runIssueAdminAction(
   repoPath: string,
   issueUrl: string,
@@ -1541,7 +1563,7 @@ export async function runIssueAdminAction(
   if (!adminScript) {
     throw new Error('未找到 autopilot_admin.py，请先安装 github-issue-autopilot')
   }
-  const res = await runner('python3', [
+  const res = await runPython(runner, [
     adminScript,
     action,
     '--repo-path',
@@ -1583,7 +1605,7 @@ export async function saveAgentConfig(params: {
     workerMode: params.workerMode,
     existing
   })
-  const res = await runner('python3', args, { timeoutMs: 45_000 })
+  const res = await runPython(runner, args, { timeoutMs: 45_000 })
   if (res.exitCode !== 0) {
     throw new Error(res.stderr.trim() || res.stdout.trim() || '保存 Agent 配置失败')
   }
@@ -1593,6 +1615,7 @@ export async function saveAgentConfig(params: {
 export async function stopAutopilot(params: {
   repoPath: string
   runner?: CommandRunner
+  findExecutable?: Parameters<typeof resolvePythonCommand>[0]
 }): Promise<string> {
   const runner = params.runner ?? defaultRunner
   const existing = findAutopilotConfigForRepo(params.repoPath, null)
@@ -1602,10 +1625,11 @@ export async function stopAutopilot(params: {
   if (!adminScript) {
     throw new Error('未找到 autopilot_admin.py，请先确认已安装 github-issue-autopilot')
   }
-  const res = await runner(
-    'python3',
+  const res = await runPython(
+    runner,
     [adminScript, 'stop', '--repo-path', params.repoPath],
-    { timeoutMs: 30_000 }
+    { timeoutMs: 30_000 },
+    params.findExecutable
   )
   if (res.exitCode !== 0) {
     throw new Error(res.stderr.trim() || res.stdout.trim() || '暂停自动处理循环失败')
@@ -1686,11 +1710,12 @@ export async function syncDivergedBranchFromTui(params: {
 
 export async function openUrlInBrowser(
   url: string,
-  runner: CommandRunner = defaultRunner
+  runner: CommandRunner = defaultRunner,
+  platform?: HostPlatform
 ): Promise<void> {
   if (!url) return
-  const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open'
-  await runner(cmd, [url], { timeoutMs: 5_000 })
+  const { cmd, args } = openUrlCommand(url, platform)
+  await runner(cmd, args, { timeoutMs: 5_000 })
 }
 
 function guessMimeType(filePath: string): string {
@@ -1774,7 +1799,7 @@ function tokenizeShellPaths(input: string): string[] | null {
         quote = null
       } else if (ch === '\\' && i + 1 < input.length) {
         const next = input[i + 1]
-        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+        if (next === '"' || (process.platform !== 'win32' && ['\\', '$', '`'].includes(next))) {
           current += next
           i += 1
         } else {
@@ -1799,7 +1824,8 @@ function tokenizeShellPaths(input: string): string[] | null {
       hasToken = true
       continue
     }
-    if (ch === '\\' && i + 1 < input.length) {
+    if (ch === '\\' && i + 1 < input.length &&
+        (process.platform !== 'win32' || /[\s()'"]/.test(input[i + 1]))) {
       current += input[i + 1]
       i += 1
       hasToken = true
@@ -1821,12 +1847,13 @@ function parseSingleFilePath(candidate: string): string | null {
     (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) ||
     (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
       ? trimmed.slice(1, -1)
-      : trimmed.replace(/\\(.)/g, '$1')
+      : trimmed
   const normalized = normalizePathCandidate(unquoted)
-  if (normalized && isExistingRegularFile(normalized)) {
-    return normalized
-  }
-  return null
+  if (normalized && isExistingRegularFile(normalized)) return normalized
+
+  const escape = process.platform === 'win32' ? /\\([\s()'"])/g : /\\(.)/g
+  const unescaped = normalizePathCandidate(unquoted.replace(escape, '$1'))
+  return unescaped && isExistingRegularFile(unescaped) ? unescaped : null
 }
 
 export function parseLocalFilePaths(rawInput: string): string[] {
@@ -1934,137 +1961,6 @@ export function attachLocalFilePath(
   stateRoot = getAutopilotStateRoot()
 ): SavedAttachment | null {
   const saved = attachLocalFilePaths(repoPath, rawPath, stateRoot)
-  return saved[0] ?? null
-}
-
-export async function captureClipboardAttachments(
-  repoPath: string,
-  stateRoot = getAutopilotStateRoot(),
-  runner: CommandRunner = defaultRunner
-): Promise<SavedAttachment[]> {
-  if (process.platform !== 'darwin') return []
-  const repoSlug = basename(resolve(repoPath)).replace(/[^\w.-]+/g, '_') || 'project'
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const targetDir = join(stateRoot, 'attachments', repoSlug, stamp)
-  mkdirSync(targetDir, { recursive: true })
-  const outPath = join(targetDir, `clipboard-${Date.now()}.png`)
-
-  // Use macOS JXA + AppKit NSPasteboard to inspect copied Finder files, images (PNG/TIFF/JPEG),
-  // or local file path text in priority order without external dependencies.
-  const jxaScript = `
-    ObjC.import("AppKit");
-    function run() {
-      const pb = $.NSPasteboard.generalPasteboard;
-      const paths = [];
-      try {
-        const fileList = pb.propertyListForType("NSFilenamesPboardType");
-        if (fileList && !fileList.isNil()) {
-          const arr = ObjC.unwrap(fileList);
-          if (Array.isArray(arr)) {
-            for (const item of arr) {
-              const p = ObjC.unwrap(item);
-              if (typeof p === "string" && p.length > 0) paths.push(p);
-            }
-          }
-        }
-      } catch (e) {}
-      if (paths.length === 0) {
-        try {
-          const urlStr = ObjC.unwrap(pb.stringForType($.NSPasteboardTypeFileURL));
-          if (typeof urlStr === "string" && urlStr.length > 0) {
-            const nsUrl = $.NSURL.URLWithString($(urlStr));
-            const p = nsUrl && !nsUrl.isNil() ? ObjC.unwrap(nsUrl.path) : "";
-            if (typeof p === "string" && p.length > 0) paths.push(p);
-          }
-        } catch (e) {}
-      }
-      if (paths.length > 0) {
-        return JSON.stringify({ kind: "files", paths });
-      }
-      try {
-        const img = $.NSImage.alloc.initWithPasteboard(pb);
-        if (img && !img.isNil()) {
-          const tiff = img.TIFFRepresentation;
-          if (tiff && !tiff.isNil()) {
-            const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
-            if (rep && !rep.isNil()) {
-              const pngType = typeof $.NSBitmapImageFileTypePNG === "number" ? $.NSBitmapImageFileTypePNG : 4;
-              const png = rep.representationUsingTypeProperties(pngType, $({}));
-              if (png && !png.isNil() && png.writeToFileAtomically($(${JSON.stringify(outPath)}), true)) {
-                return JSON.stringify({ kind: "image", path: ${JSON.stringify(outPath)} });
-              }
-            }
-          }
-        }
-      } catch (e) {}
-      try {
-        const text = ObjC.unwrap(pb.stringForType($.NSPasteboardTypeString));
-        if (typeof text === "string" && text.trim().length > 0) {
-          return JSON.stringify({ kind: "text", text });
-        }
-      } catch (e) {}
-      return JSON.stringify({ kind: "empty" });
-    }
-  `
-
-  const res = await runner('osascript', ['-l', 'JavaScript', '-e', jxaScript], { timeoutMs: 5_000 })
-  if (res.exitCode !== 0) return []
-
-  const stdout = res.stdout.trim()
-  if (!stdout) return []
-
-  try {
-    const parsed = JSON.parse(stdout) as {
-      kind?: string
-      paths?: unknown
-      path?: unknown
-      text?: unknown
-    }
-    if (parsed.kind === 'files' && Array.isArray(parsed.paths)) {
-      const validFiles = parsed.paths
-        .filter((p): p is string => typeof p === 'string' && isExistingRegularFile(p))
-      return copyFilesToAttachmentDir(repoPath, validFiles, stateRoot)
-    }
-    if (parsed.kind === 'image' && typeof parsed.path === 'string' && existsSync(parsed.path)) {
-      const st = statSync(parsed.path)
-      if (st.size === 0) return []
-      return [
-        {
-          name: basename(parsed.path),
-          mimeType: 'image/png',
-          size: st.size,
-          path: parsed.path
-        }
-      ]
-    }
-    if (parsed.kind === 'text' && typeof parsed.text === 'string') {
-      return attachLocalFilePaths(repoPath, parsed.text, stateRoot)
-    }
-  } catch {
-    // Fallback for legacy/mocked runners returning plain "ok"
-    if (stdout === 'ok' && existsSync(outPath)) {
-      const st = statSync(outPath)
-      if (st.size > 0) {
-        return [
-          {
-            name: basename(outPath),
-            mimeType: 'image/png',
-            size: st.size,
-            path: outPath
-          }
-        ]
-      }
-    }
-  }
-  return []
-}
-
-export async function captureClipboardImage(
-  repoPath: string,
-  stateRoot = getAutopilotStateRoot(),
-  runner: CommandRunner = defaultRunner
-): Promise<SavedAttachment | null> {
-  const saved = await captureClipboardAttachments(repoPath, stateRoot, runner)
   return saved[0] ?? null
 }
 
