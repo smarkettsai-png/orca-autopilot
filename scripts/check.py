@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import shlex
@@ -168,5 +169,13 @@ def main() -> int:
     return _unit(args.unit) if args.unit else _full()
 
 
+def _utf8_output() -> None:
+    # Piped output on Windows uses a legacy code page that cannot encode the UI text.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
+    _utf8_output()
     sys.exit(main())
