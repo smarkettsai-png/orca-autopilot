@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ import orca_platform
 from orca_platform import OrcaTarget, PathStyle, WorktreeId, same_path
 
 CONFIG_VERSIONS = {2, 3}
+LOGGER = logging.getLogger(__name__)
+COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 LEDGER_VERSION = 5
 COMMAND_TIMEOUT_SECONDS = 120
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -71,14 +74,6 @@ CI_FAILURE_CONCLUSIONS = {
     "ACTION_REQUIRED",
     "STARTUP_FAILURE",
     "STALE",
-}
-CI_PENDING_STATES = {
-    "PENDING",
-    "QUEUED",
-    "IN_PROGRESS",
-    "WAITING",
-    "EXPECTED",
-    "REQUESTED",
 }
 
 
@@ -132,36 +127,48 @@ def expand_path(value: str, base: Path) -> Path:
     return (path if path.is_absolute() else base / path).resolve()
 
 
+def config_integer(config: Mapping[str, Any], key: str, default: int) -> int:
+    try:
+        return int(config.get(key, default))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise WatcherError(f"{key} must be an integer") from exc
+
+
 def load_config(path: Path) -> dict[str, Any]:
     config = load_object(path)
-    if config.get("schema_version") not in CONFIG_VERSIONS:
+    version = config.get("schema_version")
+    if not isinstance(version, int) or version not in CONFIG_VERSIONS:
         raise WatcherError("config schema_version must be 2 or 3")
     base = path.resolve().parent
-    config["state_db"] = expand_path(
-        str(config.get("state_db", "autopilot.sqlite3")), base
-    )
+    state_db = expand_path(str(config.get("state_db", "autopilot.sqlite3")), base)
+    config["state_db"] = state_db
     repositories = config.get("repositories")
     if not isinstance(repositories, list) or not repositories:
         raise WatcherError("repositories must be a non-empty array")
     for item in repositories:
-        if not isinstance(item, dict) or not REPOSITORY.fullmatch(
-            str(item.get("repository", ""))
-        ):
+        if not isinstance(item, dict):
             raise WatcherError("every repository must use owner/name")
-        if not isinstance(item.get("author"), str) or not item["author"].strip():
-            raise WatcherError(f"{item.get('repository')}: author is required")
+        slug = item.get("repository")
+        if not isinstance(slug, str) or not REPOSITORY.fullmatch(slug):
+            raise WatcherError("every repository must use owner/name")
+        author = item.get("author")
+        if not isinstance(author, str) or not author.strip():
+            raise WatcherError(f"{slug}: author is required")
         if "activate_after" in item:
             item["activate_after"] = parse_time(str(item["activate_after"]))
-        item["repo_path"] = expand_path(str(item.get("repo_path", "")), base)
-        if not item["repo_path"].is_dir():
-            raise WatcherError(f"repo_path is not a directory: {item['repo_path']}")
+        repo_path = expand_path(str(item.get("repo_path", "")), base)
+        if not repo_path.is_dir():
+            raise WatcherError(f"repo_path is not a directory: {repo_path}")
+        item["repo_path"] = repo_path
         labels = item.get("labels", [])
-        if not isinstance(labels, list) or any(
-            not isinstance(label, str) or not label for label in labels
+        if (
+            not isinstance(labels, list)
+            or not labels
+            or any(not isinstance(label, str) or not label.strip() for label in labels)
         ):
-            raise WatcherError(f"{item['repository']}: labels must be strings")
+            raise WatcherError(f"{slug}: labels must be a non-empty string array")
         try:
-            config["state_db"].relative_to(item["repo_path"])
+            state_db.relative_to(repo_path)
         except ValueError:
             pass
         else:
@@ -169,11 +176,10 @@ def load_config(path: Path) -> dict[str, Any]:
     orca = config.get("orca")
     if not isinstance(orca, dict):
         raise WatcherError("orca must be an object")
-    if orca.get("cli") is not None and (
-        not isinstance(orca["cli"], str) or not orca["cli"].strip()
-    ):
+    orca_cli = orca.get("cli")
+    if orca_cli is not None and (not isinstance(orca_cli, str) or not orca_cli.strip()):
         raise WatcherError("orca.cli must be a non-empty string")
-    orca["cli"] = orca_platform.resolve_orca_cli(orca.get("cli"))
+    orca["cli"] = orca_platform.resolve_orca_cli(orca_cli)
     default_agent = orca.get("default_agent")
     allowed_agents = orca.get("allowed_agents")
     if not isinstance(default_agent, str) or not default_agent:
@@ -186,39 +192,42 @@ def load_config(path: Path) -> dict[str, Any]:
         raise WatcherError("orca.allowed_agents must be a non-empty string array")
     if default_agent not in allowed_agents:
         raise WatcherError("orca.default_agent must be included in orca.allowed_agents")
-    orca["setup"] = orca.get("setup", "run")
-    if orca["setup"] not in {"run", "skip", "inherit"}:
+    setup = orca.get("setup", "run")
+    if not isinstance(setup, str) or setup not in {"run", "skip", "inherit"}:
         raise WatcherError("orca.setup must be run, skip, or inherit")
-    lease = int(config.get("lease_timeout_seconds", 3000))
+    orca["setup"] = setup
+    lease = config_integer(config, "lease_timeout_seconds", 3000)
     if lease < 1:
         raise WatcherError("lease_timeout_seconds must be positive")
     config["lease_timeout_seconds"] = lease
-    worker_timeout = int(config.get("worker_timeout_seconds", 2700))
+    worker_timeout = config_integer(config, "worker_timeout_seconds", 2700)
     if worker_timeout < 1:
         raise WatcherError("worker_timeout_seconds must be positive")
     config["worker_timeout_seconds"] = worker_timeout
-    heartbeat_timeout = int(config.get("heartbeat_timeout_seconds", 900))
+    heartbeat_timeout = config_integer(config, "heartbeat_timeout_seconds", 900)
     if heartbeat_timeout < 0:
         raise WatcherError("heartbeat_timeout_seconds must be non-negative")
     config["heartbeat_timeout_seconds"] = heartbeat_timeout
     config["poll_interval_seconds"] = max(
-        1, int(config.get("poll_interval_seconds", 180))
+        1, config_integer(config, "poll_interval_seconds", 180)
     )
-    config["max_attempts"] = int(config.get("max_attempts", 2))
+    config["max_attempts"] = config_integer(config, "max_attempts", 2)
     if config["max_attempts"] < 1:
         raise WatcherError("max_attempts must be positive")
     config["max_concurrent_workers"] = max(
-        1, min(3, int(config.get("max_concurrent_workers", 3)))
+        1, min(3, config_integer(config, "max_concurrent_workers", 3))
     )
     policy = config.get("policy", {})
+    if not isinstance(policy, dict):
+        raise WatcherError("policy must be an object")
     if policy.get("scope_approval") != "eligible-issue":
         raise WatcherError("policy.scope_approval must be eligible-issue")
     publication = policy.get("publication", "auto-merge")
-    if publication not in PUBLICATION_MODES:
+    if not isinstance(publication, str) or publication not in PUBLICATION_MODES:
         raise WatcherError("policy.publication must be auto-merge, pr-only, or never")
     policy["publication"] = publication
     merge_method = policy.get("merge_method", "squash")
-    if merge_method not in MERGE_METHODS:
+    if not isinstance(merge_method, str) or merge_method not in MERGE_METHODS:
         raise WatcherError("policy.merge_method must be squash, merge, or rebase")
     policy["merge_method"] = merge_method
     pre_merge_commands = policy.get("pre_merge_commands", [])
@@ -240,8 +249,14 @@ def load_config(path: Path) -> dict[str, Any]:
     ):
         raise WatcherError("pre_merge.timeout_seconds must be a positive integer")
     policy["require_ci"] = bool(policy.get("require_ci", True))
+    required_checks = policy.get("required_checks", [])
+    if not isinstance(required_checks, list) or any(
+        not isinstance(name, str) or not name.strip() for name in required_checks
+    ):
+        raise WatcherError("policy.required_checks must be an array of check names")
+    policy["required_checks"] = required_checks
     policy["sync_local_branch"] = bool(policy.get("sync_local_branch", True))
-    max_conflict_resolutions = int(policy.get("max_conflict_resolutions", 2))
+    max_conflict_resolutions = config_integer(policy, "max_conflict_resolutions", 2)
     if max_conflict_resolutions < 0:
         raise WatcherError("policy.max_conflict_resolutions must be non-negative")
     policy["max_conflict_resolutions"] = max_conflict_resolutions
@@ -249,7 +264,8 @@ def load_config(path: Path) -> dict[str, Any]:
     if worker_mode not in WORKER_MODES:
         raise WatcherError("policy.worker_mode must be standard or lite")
     policy["worker_mode"] = worker_mode
-    if policy.get("max_risk", "medium") not in {"low", "medium"}:
+    max_risk = policy.get("max_risk", "medium")
+    if not isinstance(max_risk, str) or max_risk not in {"low", "medium"}:
         raise WatcherError("policy.max_risk must be low or medium")
     config["policy"] = policy
     if config.get("schema_version") == 3:
@@ -468,14 +484,18 @@ class Ledger:
         existing = {
             row[1] for row in self.connection.execute("PRAGMA table_info(attempts)")
         }
-        for name in (
-            "agent_id",
-            "orca_task_id",
-            "orca_dispatch_id",
-            "orca_worktree_id",
-        ):
-            if name not in existing:
-                self.connection.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT")
+        if "agent_id" not in existing:
+            self.connection.execute("ALTER TABLE attempts ADD COLUMN agent_id TEXT")
+        if "orca_task_id" not in existing:
+            self.connection.execute("ALTER TABLE attempts ADD COLUMN orca_task_id TEXT")
+        if "orca_dispatch_id" not in existing:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN orca_dispatch_id TEXT"
+            )
+        if "orca_worktree_id" not in existing:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN orca_worktree_id TEXT"
+            )
 
     def _migrate_v3(self) -> None:
         issue_columns = {
@@ -488,9 +508,18 @@ class Ledger:
         attempt_columns = {
             row[1] for row in self.connection.execute("PRAGMA table_info(attempts)")
         }
-        for name in ("last_heartbeat", "output_digest", "failure_patch_path"):
-            if name not in attempt_columns:
-                self.connection.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT")
+        if "last_heartbeat" not in attempt_columns:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN last_heartbeat TEXT"
+            )
+        if "output_digest" not in attempt_columns:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN output_digest TEXT"
+            )
+        if "failure_patch_path" not in attempt_columns:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN failure_patch_path TEXT"
+            )
 
     def _migrate_v4(self) -> None:
         attempt_columns = {
@@ -498,9 +527,10 @@ class Ledger:
         }
         if "pr_number" not in attempt_columns:
             self.connection.execute("ALTER TABLE attempts ADD COLUMN pr_number INTEGER")
-        for name in ("pr_url", "merged_at"):
-            if name not in attempt_columns:
-                self.connection.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT")
+        if "pr_url" not in attempt_columns:
+            self.connection.execute("ALTER TABLE attempts ADD COLUMN pr_url TEXT")
+        if "merged_at" not in attempt_columns:
+            self.connection.execute("ALTER TABLE attempts ADD COLUMN merged_at TEXT")
 
     def metadata(self, key: str) -> str | None:
         row = self.connection.execute(
@@ -551,10 +581,15 @@ class Ledger:
                 )
             else:
                 self.connection.execute(
-                    """UPDATE issues SET depends_on=?
+                    """UPDATE issues SET title=?, issue_updated_at=?, depends_on=?
                        WHERE node_id=? AND status IN ('queued', 'retry-pending',
                        'failed')""",
-                    (depends_json, issue["id"]),
+                    (
+                        issue.get("title", ""),
+                        issue["updatedAt"],
+                        depends_json,
+                        issue["id"],
+                    ),
                 )
                 cursor = self.connection.execute(
                     """UPDATE issues SET status='retry-pending', title=?,
@@ -864,7 +899,7 @@ class Ledger:
             dict(row)
             for row in self.connection.execute(
                 """SELECT attempts.*, issues.repository, issues.issue_number,
-                issues.url, issues.title
+                issues.url, issues.title, issues.issue_updated_at
                FROM attempts JOIN issues USING(node_id)
                WHERE attempts.status='running' ORDER BY issues.created_at,
                issues.issue_number"""
@@ -876,7 +911,7 @@ class Ledger:
             dict(row)
             for row in self.connection.execute(
                 """SELECT attempts.*, issues.repository, issues.issue_number,
-                issues.url, issues.title
+                issues.url, issues.title, issues.issue_updated_at
                FROM attempts JOIN issues USING(node_id)
                WHERE attempts.status='pr-open' ORDER BY issues.created_at,
                issues.issue_number"""
@@ -1746,23 +1781,25 @@ def validate_attempt(
             raise WatcherError("lite receipt has no new commits beyond base SHA")
         return
     state = repair_run_state(repo, attempt["run_id"])
-    receipts = state.get("receipts")
-    if not isinstance(receipts, dict):
-        receipts = {}
-    commit_receipts = [
-        item.get("value")
-        for item in receipts.values()
-        if isinstance(item, dict) and item.get("kind") == "commit"
-    ]
-    # shortcut: workers are not required to record a commit receipt, so the HEAD is
-    # bound only when one exists.
     if (
         state.get("base_sha") != attempt["base_sha"]
         or (url is not None and state.get("source_url") != url)
-        or (commit_receipts and attempt["head_sha"] not in commit_receipts)
+        or attempt["head_sha"] not in commit_receipt_shas(state.get("receipts"))
         or state.get("state") not in {"REVIEW", "AWAIT_PUBLICATION_APPROVAL"}
     ):
         raise WatcherError("repair run ledger does not confirm a reviewed local result")
+
+
+def commit_receipt_shas(receipts: object) -> set[str]:
+    if not isinstance(receipts, dict):
+        return set()
+    return {
+        item["value"]
+        for item in receipts.values()
+        if isinstance(item, dict)
+        and item.get("kind") == "commit"
+        and isinstance(item.get("value"), str)
+    }
 
 
 def validate_already_merged_attempt(
@@ -1777,15 +1814,10 @@ def validate_already_merged_attempt(
         if git(repo, "rev-parse", f"{attempt[name]}^{{commit}}") != attempt[name]:
             raise WatcherError(f"receipt {name.removesuffix('_sha')} SHA is invalid")
     state = load_repair_run_state(repo, attempt["run_id"])
-    commit_receipts = [
-        receipt.get("value")
-        for receipt in state.get("receipts", {}).values()
-        if isinstance(receipt, dict) and receipt.get("kind") == "commit"
-    ]
     if (
         state.get("base_sha") != attempt["base_sha"]
         or state.get("source_url") != url
-        or attempt["head_sha"] not in commit_receipts
+        or attempt["head_sha"] not in commit_receipt_shas(state.get("receipts"))
         or state.get("state") not in {"REVIEW", "AWAIT_PUBLICATION_APPROVAL"}
     ):
         raise WatcherError("repair run ledger does not confirm a reviewed local result")
@@ -1980,7 +2012,10 @@ def repository_metadata(repository: dict[str, Any]) -> dict[str, Any]:
         raise WatcherError("gh repo view returned invalid JSON") from exc
     if not isinstance(metadata, dict):
         raise WatcherError("gh repo view returned a non-object response")
-    if metadata.get("nameWithOwner", "").lower() != repository["repository"].lower():
+    canonical_slug = metadata.get("nameWithOwner")
+    if not isinstance(canonical_slug, str) or (
+        canonical_slug.lower() != repository["repository"].lower()
+    ):
         raise WatcherError(
             f"repository canonical name mismatch: {metadata.get('nameWithOwner')}"
         )
@@ -2068,7 +2103,8 @@ def _valid_receipt_dict(payload: str) -> dict[str, Any] | None:
         return None
     if (
         isinstance(value, dict)
-        and value.get("status") in CHILD_STATES
+        and isinstance(value.get("status"), str)
+        and value["status"] in CHILD_STATES
         and isinstance(value.get("summary"), str)
     ):
         return value
@@ -2151,14 +2187,7 @@ def recover_receipt_from_repair_ledger(
     receipts = state.get("receipts")
     if not isinstance(receipts, dict):
         receipts = {}
-    commit_receipts = [
-        item.get("value")
-        for item in receipts.values()
-        if isinstance(item, dict)
-        and item.get("kind") == "commit"
-        and isinstance(item.get("value"), str)
-    ]
-    if commit_receipts and head_sha not in commit_receipts:
+    if head_sha not in commit_receipt_shas(receipts):
         return None
     summary = ""
     verification = receipts.get("verification")
@@ -2250,6 +2279,12 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
     policy = config.get("policy", {})
     publication = policy.get("publication", "auto-merge")
     worker_mode = policy.get("worker_mode", "standard")
+    commit_receipt = (
+        "After each commit, get its SHA with `git rev-parse HEAD` and run "
+        "`python <repair>/scripts/run_state.py receipt "
+        f"--run-id {run['run_id']} --kind commit --key <sha> --value <sha>` "
+        "with that SHA in both places. "
+    )
     conflict_ctx = run.get("conflict_context")
     if isinstance(conflict_ctx, dict) and conflict_ctx.get("pr_url"):
         pr_url = str(conflict_ctx["pr_url"])
@@ -2318,7 +2353,8 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
             f"origin/{base_branch}`), "
             "resolve all merge conflicts while preserving both the Issue "
             f"#{run['issue_number']} changes and the latest `{base_branch}` changes, "
-            f"and commit the conflict resolution cleanly; "
+            "and commit the conflict resolution cleanly; "
+            f"{commit_receipt}"
             "4) run targeted and relevant broader tests plus an independent review "
             "of the resolved diff, "
             f"and transition the repair ledger to AWAIT_PUBLICATION_APPROVAL. "
@@ -2369,7 +2405,8 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
             "open state, author, and labels. "
             "Work directly in this single session: do not spawn an independent "
             "reviewer subagent and do not run "
-            "repair-ledger ceremonies. Instead: "
+            "repair-ledger ceremonies. This mode has no reviewed-commit receipt. "
+            "Instead: "
             f"1) read the Issue with `gh issue view {run['url']}` and record the "
             "starting `git rev-parse HEAD` as `base_sha`; "
             "2) implement one bounded local change at risk no greater than "
@@ -2409,8 +2446,8 @@ def prompt_for(run: dict[str, Any], config: dict[str, Any]) -> str:
         "Stop on ambiguity, unsafe work, expansion, dependency upgrades, migrations, "
         "security/auth/payment changes, "
         f"public API changes, destructive operations, or a broad diff. {handoff_note}"
-        "Commit only the isolated task changes. Finish with exactly one single-line "
-        "receipt "
+        f"Commit only the isolated task changes. {commit_receipt}"
+        "Finish with exactly one single-line receipt "
         "using the literal prefix `AUTOPILOT_RESULT: `. Example (replace the "
         "placeholders):\n"
         "AUTOPILOT_RESULT: "
@@ -3006,6 +3043,12 @@ def run_pre_merge_commands(
     return None
 
 
+def repo_pr_url(slug: str, url: str) -> None:
+    pattern = rf"https://github\.com/{re.escape(slug)}/pull/[0-9]+"
+    if not re.fullmatch(pattern, url, re.I):
+        raise WatcherError(f"PR URL does not belong to {slug}")
+
+
 def find_existing_open_pr(repository: str, branch: str) -> dict[str, Any] | None:
     result = command(
         [
@@ -3019,7 +3062,7 @@ def find_existing_open_pr(repository: str, branch: str) -> dict[str, Any] | None
             "--state",
             "open",
             "--json",
-            "number,url",
+            "number,url,isCrossRepository",
         ],
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
@@ -3029,15 +3072,108 @@ def find_existing_open_pr(repository: str, branch: str) -> dict[str, Any] | None
         items = json.loads(result.stdout or "[]")
     except json.JSONDecodeError as exc:
         raise WatcherError("gh pr list returned invalid JSON") from exc
-    if isinstance(items, list) and items:
-        first = items[0]
-        if (
-            isinstance(first, dict)
-            and isinstance(first.get("url"), str)
-            and isinstance(first.get("number"), int)
-        ):
-            return {"pr_number": first["number"], "pr_url": first["url"]}
+    if isinstance(items, list):
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("url"), str)
+                and isinstance(item.get("number"), int)
+                and item.get("isCrossRepository") is not True
+            ):
+                repo_pr_url(repository, item["url"])
+                return {"pr_number": item["number"], "pr_url": item["url"]}
     return None
+
+
+def verify_publication_issue(
+    repository: dict[str, Any], attempt: dict[str, Any]
+) -> None:
+    slug = repository["repository"]
+    result = command(
+        [
+            "gh",
+            "issue",
+            "view",
+            str(attempt["issue_number"]),
+            "--repo",
+            slug,
+            "--json",
+            "id,state,labels,updatedAt",
+        ],
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+    if result.returncode:
+        raise WatcherError(result.stderr.strip() or "failed to recheck Issue")
+    try:
+        issue = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise WatcherError("Issue recheck returned invalid JSON") from exc
+    if not isinstance(issue, dict) or issue.get("state") != "OPEN":
+        raise WatcherError("Issue is no longer open")
+    if attempt.get("node_id") and issue.get("id") != attempt["node_id"]:
+        raise WatcherError("Issue identity changed before publication")
+    labels = issue.get("labels")
+    actual = (
+        {
+            item["name"]
+            for item in labels
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        if isinstance(labels, list)
+        else set()
+    )
+    required = repository.get("labels", [])
+    if not required or not set(required).issubset(actual):
+        raise WatcherError("Issue no longer has the required labels")
+    updated_at = attempt.get("issue_updated_at")
+    if not updated_at or issue.get("updatedAt") != updated_at:
+        raise WatcherError("Issue changed since it was approved for this attempt")
+
+
+def verify_publication_remote(worktree: Path, slug: str, *, push: bool) -> None:
+    args = ["remote", "get-url", "--all"]
+    if push:
+        args.append("--push")
+    urls = git(worktree, *args, "origin").splitlines()
+    allowed = {
+        f"{prefix}{slug.lower()}{suffix}"
+        for prefix in (
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+        )
+        for suffix in ("", ".git")
+    }
+    if len(urls) != 1 or urls[0].lower() not in allowed:
+        direction = "push" if push else "fetch"
+        raise WatcherError(f"origin {direction} URL does not match {slug}")
+
+
+def publication_head(attempt: dict[str, Any]) -> str:
+    head = attempt.get("head_sha")
+    if not isinstance(head, str) or not COMMIT_SHA.fullmatch(head):
+        raise WatcherError("verified publication head SHA is missing or invalid")
+    return head
+
+
+def push_verified_head(
+    worktree: Path, slug: str, branch: str, head: str, *, previous: str | None = None
+) -> None:
+    verify_publication_remote(worktree, slug, push=True)
+    ref = f"refs/heads/{branch}"
+    args = ["push", "--no-follow-tags", "--recurse-submodules=no"]
+    if previous is not None:
+        args.append(f"--force-with-lease={ref}:{previous}")
+    result = command(
+        ["git", "-C", str(worktree), *args, "origin", f"{head}:{ref}"],
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+    if result.returncode:
+        raise WatcherError(
+            result.stderr.strip()
+            or result.stdout.strip()
+            or f"git push failed for {branch}"
+        )
 
 
 def publish_attempt_pr(
@@ -3049,16 +3185,10 @@ def publish_attempt_pr(
     worktree = Path(str(attempt["worktree_path"]))
     branch = str(attempt["branch"])
     slug = str(repository["repository"])
-    push = command(
-        ["git", "-C", str(worktree), "push", "-u", "origin", branch],
-        timeout=COMMAND_TIMEOUT_SECONDS,
-    )
-    if push.returncode:
-        raise WatcherError(
-            push.stderr.strip()
-            or push.stdout.strip()
-            or f"git push failed for {branch}"
-        )
+    head = publication_head(attempt)
+    repository_metadata(repository)
+    verify_publication_issue(repository, attempt)
+    push_verified_head(worktree, slug, branch, head)
     existing = find_existing_open_pr(slug, branch)
     if existing is not None:
         return existing
@@ -3110,8 +3240,9 @@ def publish_attempt_pr(
     )
     if not pr_url:
         raise WatcherError("gh pr create did not return a PR URL")
+    repo_pr_url(slug, pr_url)
     pr_view = github_pr_view(pr_url)
-    return {"pr_number": int(pr_view["number"]), "pr_url": str(pr_view["url"])}
+    return {"pr_number": pr_view["number"], "pr_url": pr_url}
 
 
 def github_pr_view(pr_url: str) -> dict[str, Any]:
@@ -3122,8 +3253,8 @@ def github_pr_view(pr_url: str) -> dict[str, Any]:
             "view",
             pr_url,
             "--json",
-            "number,url,state,mergeable,mergeStateStatus,statusCheckRollup,"
-            "headRefOid,baseRefName,headRefName",
+            "number,url,state,mergeable,mergeStateStatus,headRefOid,"
+            "baseRefName,headRefName,isCrossRepository",
         ],
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
@@ -3133,7 +3264,11 @@ def github_pr_view(pr_url: str) -> dict[str, Any]:
         value = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise WatcherError("gh pr view returned invalid JSON") from exc
-    if not isinstance(value, dict) or not value.get("state"):
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("state"), str)
+        or not isinstance(value.get("number"), int)
+    ):
         raise WatcherError("gh pr view returned an unexpected payload")
     return value
 
@@ -3144,29 +3279,27 @@ def try_clean_merge_pr_conflict(
     base_branch: str,
     pre_merge_commands: list[str],
     *,
+    repository: dict[str, Any],
+    attempt: dict[str, Any],
     pre_merge: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Attempt a clean deterministic merge of origin/<base_branch> into the PR worktree.
-    Returns the new HEAD SHA if the merge, pre-merge checks, and push all succeed;
-    otherwise aborts/resets cleanly and returns None so an AI worker can resolve
-    conflicts.
-    """
+    """Update the verified PR branch with a deterministic, checked base merge."""
     if not head_branch or not base_branch or not worktree.is_dir():
         return None
+    slug = repository["repository"]
+    old_head = publication_head(attempt)
     try:
-        if git(worktree, "status", "--porcelain"):
+        if (
+            git(worktree, "status", "--porcelain")
+            or git(worktree, "rev-parse", "HEAD") != old_head
+        ):
             return None
-        old_head = git(worktree, "rev-parse", "HEAD")
+        repository_metadata(repository)
+        fetch_publication_base(worktree, slug, base_branch)
     except WatcherError:
         return None
-    fetch = command(
-        ["git", "-C", str(worktree), "fetch", "origin", base_branch],
-        timeout=COMMAND_TIMEOUT_SECONDS,
-    )
-    if fetch.returncode != 0:
-        return None
     merge = command(
-        ["git", "-C", str(worktree), "merge", "--no-edit", f"origin/{base_branch}"],
+        ["git", "-C", str(worktree), "merge", "--no-edit", "FETCH_HEAD"],
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
     if merge.returncode != 0:
@@ -3175,36 +3308,36 @@ def try_clean_merge_pr_conflict(
             timeout=COMMAND_TIMEOUT_SECONDS,
         )
         return None
-    if (
-        run_pre_merge_commands(worktree, pre_merge_commands, pre_merge=pre_merge)
-        is not None
-    ):
-        command(
-            ["git", "-C", str(worktree), "reset", "--hard", old_head],
-            timeout=COMMAND_TIMEOUT_SECONDS,
-        )
-        return None
-    push = command(
-        [
-            "git",
-            "-C",
-            str(worktree),
-            "push",
-            "origin",
-            f"HEAD:refs/heads/{head_branch}",
-        ],
-        timeout=COMMAND_TIMEOUT_SECONDS,
-    )
-    if push.returncode != 0:
-        command(
-            ["git", "-C", str(worktree), "reset", "--hard", old_head],
-            timeout=COMMAND_TIMEOUT_SECONDS,
-        )
-        return None
     try:
-        return git(worktree, "rev-parse", "HEAD")
+        head = git(worktree, "rev-parse", "HEAD")
+        failure = run_pre_merge_commands(
+            worktree, pre_merge_commands, pre_merge=pre_merge
+        )
+        if failure is not None:
+            raise WatcherError(failure)
+        if git(worktree, "rev-parse", "HEAD") != head:
+            raise WatcherError("worktree head changed during pre-merge checks")
+        verify_publication_issue(repository, attempt)
+        push_verified_head(worktree, slug, head_branch, head, previous=old_head)
     except WatcherError:
+        command(
+            ["git", "-C", str(worktree), "reset", "--hard", old_head],
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
         return None
+    return head
+
+
+def fetch_publication_base(worktree: Path, slug: str, branch: str) -> None:
+    verify_publication_remote(worktree, slug, push=False)
+    git(
+        worktree,
+        "fetch",
+        "--no-tags",
+        "--recurse-submodules=no",
+        "origin",
+        f"refs/heads/{branch}",
+    )
 
 
 def publish_conflict_resolution_pr(
@@ -3220,97 +3353,81 @@ def publish_conflict_resolution_pr(
     pr_number = conflict_ctx.get("pr_number")
     if not head_branch or not pr_url:
         raise WatcherError("conflict resolution context is missing PR branch or URL")
-    fetch = command(
-        ["git", "-C", str(worktree), "fetch", "origin", base_branch],
-        timeout=COMMAND_TIMEOUT_SECONDS,
-    )
-    if fetch.returncode != 0:
-        raise WatcherError(
-            fetch.stderr.strip() or f"git fetch origin {base_branch} failed"
-        )
+    slug = repository["repository"]
+    repo_pr_url(slug, pr_url)
+    head = publication_head(attempt)
+    previous_head = publication_head(conflict_ctx)
+    repository_metadata(repository)
+    fetch_publication_base(worktree, slug, base_branch)
     ancestor = command(
-        [
-            "git",
-            "-C",
-            str(worktree),
-            "merge-base",
-            "--is-ancestor",
-            f"origin/{base_branch}",
-            "HEAD",
-        ],
+        ["git", "-C", str(worktree), "merge-base", "--is-ancestor", "FETCH_HEAD", head],
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
     if ancestor.returncode != 0:
         raise WatcherError(
-            "conflict resolution commit does not incorporate latest "
-            f"origin/{base_branch}"
+            f"conflict resolution commit does not incorporate origin/{base_branch}"
         )
-    push = command(
-        [
-            "git",
-            "-C",
-            str(worktree),
-            "push",
-            "origin",
-            f"HEAD:refs/heads/{head_branch}",
-        ],
-        timeout=COMMAND_TIMEOUT_SECONDS,
-    )
-    if push.returncode != 0:
-        expected_sha = str(conflict_ctx.get("head_sha") or "")
-        lease = (
-            f"--force-with-lease=refs/heads/{head_branch}:{expected_sha}"
-            if expected_sha
-            else "--force-with-lease"
-        )
-        push = command(
-            [
-                "git",
-                "-C",
-                str(worktree),
-                "push",
-                lease,
-                "origin",
-                f"HEAD:refs/heads/{head_branch}",
-            ],
-            timeout=COMMAND_TIMEOUT_SECONDS,
-        )
-        if push.returncode != 0:
-            raise WatcherError(
-                push.stderr.strip()
-                or push.stdout.strip()
-                or f"git push to existing PR branch {head_branch} failed"
-            )
+    verify_publication_issue(repository, attempt)
+    push_verified_head(worktree, slug, head_branch, head, previous=previous_head)
     if not isinstance(pr_number, int):
         pr_view = github_pr_view(pr_url)
-        pr_number = int(pr_view["number"])
-        pr_url = str(pr_view["url"])
+        pr_number = pr_view["number"]
     return {"pr_number": pr_number, "pr_url": pr_url}
 
 
-def evaluate_pr_checks(rollup: Any) -> tuple[str, str]:
-    if not isinstance(rollup, list) or not rollup:
-        return "passed", "no CI checks configured"
-    failed: list[str] = []
-    pending: list[str] = []
-    for item in rollup:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or item.get("context") or "check")
-        conclusion = str(item.get("conclusion") or "").upper()
-        state = str(item.get("state") or item.get("status") or "").upper()
-        if conclusion in CI_FAILURE_CONCLUSIONS or state in CI_FAILURE_CONCLUSIONS:
-            failed.append(f"{name} ({conclusion or state})")
-        elif state in CI_PENDING_STATES or (
-            not conclusion
-            and state not in {"SUCCESS", "COMPLETED", "NEUTRAL", "SKIPPED"}
+def evaluate_pr_checks(slug: str, head: str, required: list[str]) -> tuple[str, str]:
+    if not required:
+        return "pending", "configure policy.required_checks"
+    states: dict[str, set[str]] = {name: set() for name in required}
+    for endpoint, key in (("check-runs", "check_runs"), ("status", "statuses")):
+        try:
+            result = command(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{slug}/commits/{head}/{endpoint}",
+                    "--paginate",
+                    "--slurp",
+                ],
+                timeout=COMMAND_TIMEOUT_SECONDS,
+            )
+            pages = json.loads(result.stdout) if not result.returncode else None
+        except (WatcherError, json.JSONDecodeError):
+            pages = None
+        if isinstance(pages, dict):
+            pages = [pages]
+        if (
+            not isinstance(pages, list)
+            or not pages
+            or any(
+                not isinstance(page, dict) or not isinstance(page.get(key), list)
+                for page in pages
+            )
         ):
-            pending.append(name)
+            return "pending", f"could not verify {endpoint} for the recorded head"
+        for page in pages:
+            for item in page[key]:
+                if not isinstance(item, dict):
+                    continue
+                if endpoint == "status":
+                    name = item.get("context")
+                    state = item.get("state")
+                else:
+                    name = item.get("name")
+                    state = (
+                        item.get("conclusion")
+                        if item.get("status") == "completed"
+                        else None
+                    )
+                if isinstance(name, str) and name in states:
+                    states[name].add(state.upper() if isinstance(state, str) else "")
+    failed = [name for name, seen in states.items() if seen & CI_FAILURE_CONCLUSIONS]
     if failed:
         return "failed", f"CI checks failed: {', '.join(failed[:5])}"
+    pending = [name for name, seen in states.items() if seen != {"SUCCESS"}]
     if pending:
         return "pending", f"waiting for CI checks: {', '.join(pending[:5])}"
-    return "passed", f"all {len(rollup)} CI check(s) passed"
+    return "passed", f"all {len(states)} required CI check(s) passed"
 
 
 def merge_github_pr(pr_url: str, method: str, head_sha: str) -> None:
@@ -3331,15 +3448,15 @@ def merge_github_pr(pr_url: str, method: str, head_sha: str) -> None:
         ],
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
-    if result.returncode:
-        state = github_pr_view(pr_url)
-        if state.get("state") != "MERGED":
-            raise WatcherError(
-                result.stderr.strip() or result.stdout.strip() or "gh pr merge failed"
-            )
     confirmed = github_pr_view(pr_url)
-    if confirmed.get("state") != "MERGED":
-        raise WatcherError(f"PR remained in state {confirmed.get('state')} after merge")
+    if result.returncode and (
+        confirmed.get("state") != "MERGED" or confirmed.get("headRefOid") != head_sha
+    ):
+        raise WatcherError(
+            result.stderr.strip() or result.stdout.strip() or "gh pr merge failed"
+        )
+    if confirmed.get("state") != "MERGED" or confirmed.get("headRefOid") != head_sha:
+        raise WatcherError("PR merge could not be confirmed for the verified SHA")
 
 
 def _git_operation_in_progress(repo: Path) -> bool:
@@ -3749,6 +3866,7 @@ def reconcile_pull_requests(
     publication = policy.get("publication", "auto-merge")
     merge_method = policy.get("merge_method", "squash")
     require_ci = bool(policy.get("require_ci", True))
+    required_checks = policy.get("required_checks", [])
     sync_local_branch = bool(policy.get("sync_local_branch", True))
     pre_merge_commands = list(policy.get("pre_merge_commands", []))
     orca_cli = config.get("orca", {}).get("cli")
@@ -3770,10 +3888,34 @@ def reconcile_pull_requests(
         if repository is None:
             continue
         try:
+            repo_pr_url(repository["repository"], pr_url)
             pr = github_pr_view(pr_url)
         except WatcherError:
             continue
         pr_state = str(pr.get("state", "")).upper()
+        head: str | None = None
+        if pr_state == "MERGED" or (pr_state == "OPEN" and publication == "auto-merge"):
+            try:
+                head = publication_head(attempt)
+                if pr.get("headRefOid") != head or pr.get("isCrossRepository") is True:
+                    raise WatcherError("PR head disagrees with verified repo and SHA")
+            except WatcherError as exc:
+                summary = f"automatic PR merge refused ({pr_url}): {exc}"
+                ledger.finish(
+                    attempt["node_id"],
+                    attempt["attempt_number"],
+                    "needs-human",
+                    summary=summary,
+                )
+                updated.append(
+                    {
+                        "url": attempt["url"],
+                        "status": "needs-human",
+                        "pr_url": pr_url,
+                        "summary": summary,
+                    }
+                )
+                continue
         if pr_state == "MERGED":
             try:
                 close_github_issue(attempt["url"])
@@ -3845,7 +3987,7 @@ def reconcile_pull_requests(
                 }
             )
             continue
-        if pr_state != "OPEN" or publication != "auto-merge":
+        if pr_state != "OPEN" or publication != "auto-merge" or head is None:
             continue
         mergeable = str(pr.get("mergeable") or "").upper()
         merge_status = str(pr.get("mergeStateStatus") or "").upper()
@@ -3855,10 +3997,6 @@ def reconcile_pull_requests(
             base_branch = str(pr.get("baseRefName") or "main")
             head_branch = str(pr.get("headRefName") or attempt.get("branch") or "")
             if max_conflicts > 0 and conflict_count < max_conflicts and head_branch:
-                command(
-                    ["git", "-C", str(repository["repo_path"]), "fetch", "origin"],
-                    timeout=COMMAND_TIMEOUT_SECONDS,
-                )
                 worktree_value = attempt.get("worktree_path")
                 clean_head = (
                     try_clean_merge_pr_conflict(
@@ -3866,6 +4004,8 @@ def reconcile_pull_requests(
                         head_branch,
                         base_branch,
                         pre_merge_commands,
+                        repository=repository,
+                        attempt=attempt,
                         pre_merge=config.get("pre_merge"),
                     )
                     if isinstance(worktree_value, str) and worktree_value
@@ -3905,7 +4045,7 @@ def reconcile_pull_requests(
                     pr_url,
                     head_branch,
                     base_branch,
-                    str(pr.get("headRefOid") or attempt.get("head_sha") or ""),
+                    head,
                     summary,
                     round_number,
                 )
@@ -3981,8 +4121,18 @@ def reconcile_pull_requests(
         if mergeable == "UNKNOWN":
             continue
         if require_ci:
-            ci_state, ci_detail = evaluate_pr_checks(pr.get("statusCheckRollup"))
+            ci_state, ci_detail = evaluate_pr_checks(
+                repository["repository"], head, required_checks
+            )
             if ci_state == "pending":
+                updated.append(
+                    {
+                        "url": attempt["url"],
+                        "status": "pr-open",
+                        "pr_url": pr_url,
+                        "reason": ci_detail,
+                    }
+                )
                 continue
             if ci_state == "failed":
                 summary = f"PR blocked by {ci_detail} ({pr_url})"
@@ -4020,6 +4170,8 @@ def reconcile_pull_requests(
                     }
                 )
                 continue
+        else:
+            LOGGER.warning("Skipping CI gate (%s): policy.require_ci is false", pr_url)
         worktree_value = attempt.get("worktree_path")
         worktree = (
             Path(worktree_value)
@@ -4065,7 +4217,7 @@ def reconcile_pull_requests(
             )
             continue
         try:
-            merge_github_pr(pr_url, merge_method, str(pr.get("headRefOid") or ""))
+            merge_github_pr(pr_url, merge_method, head)
         except WatcherError as exc:
             summary = f"automatic PR merge failed ({pr_url}): {exc}"
             ledger.finish(
@@ -4367,9 +4519,9 @@ def reconcile_workers(
                     for item in config["repositories"]
                     if item["repository"] == attempt["repository"]
                 )
-            if receipt is None:
-                receipt = recover_receipt_from_repair_ledger(repository, attempt)
             worker_mode = config.get("policy", {}).get("worker_mode", "standard")
+            if receipt is None and worker_mode != "lite":
+                receipt = recover_receipt_from_repair_ledger(repository, attempt)
             status, summary, evidence = verified_receipt(
                 receipt,
                 repository,
