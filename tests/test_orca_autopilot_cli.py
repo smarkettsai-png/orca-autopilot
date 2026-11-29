@@ -597,7 +597,8 @@ class InstallerUpdateTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # resolve(): CI temp paths are 8.3 short names; the code sees long ones.
+        self.root = Path(tmp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         env = mock.patch.dict(

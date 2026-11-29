@@ -29,7 +29,8 @@ SIGNER = ".github/workflows/release.yml"
 class WorkflowUpdateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        # resolve(): CI temp paths are 8.3 short names; the code sees long ones.
+        self.root = Path(self.temporary.name).resolve()
 
         self.addCleanup(self.temporary.cleanup)
         self.home = self.root / "家"
