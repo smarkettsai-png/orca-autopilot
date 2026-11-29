@@ -478,6 +478,30 @@ class AutopilotAdminTests(unittest.TestCase):
             result = ADMIN.automation_precheck(config)
         self.assertEqual("healthy", result["status"])
         self.assertFalse(result["run_automation"])
+        # cmd.exe replaces the tab title with the running command line.
+        cmd_title = {
+            "result": {
+                "terminals": [
+                    {
+                        "title": 'cmd.exe - "py.exe" '
+                        '"runtime\\issue_watcher.py" "run" "--config" "c.json"',
+                        "connected": True,
+                        "handle": "t1",
+                    }
+                ]
+            }
+        }
+        with mock.patch.object(
+            ADMIN,
+            "orca_json",
+            side_effect=[
+                ready,
+                {"result": {"repo": {"path": str(self.repo)}}},
+                cmd_title,
+            ],
+        ):
+            result = ADMIN.automation_precheck(config)
+        self.assertEqual("healthy", result["status"])
         with mock.patch.object(
             ADMIN,
             "orca_json",

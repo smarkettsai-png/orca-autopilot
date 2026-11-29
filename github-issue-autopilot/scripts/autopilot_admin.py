@@ -660,7 +660,7 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
         connected = [
             item
             for item in terminals.get("result", {}).get("terminals", [])
-            if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+            if is_coordinator(item) and item.get("connected")
         ]
         if len(connected) == 1:
             return {
@@ -681,6 +681,14 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
         }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
         return {"status": "needs-recovery", "run_automation": True, "error": str(exc)}
+
+
+def is_coordinator(terminal: dict[str, Any]) -> bool:
+    title = str(terminal.get("title") or "")
+    # cmd.exe swaps the tab title for the running command line on Windows.
+    return title == COORDINATOR_TITLE or (
+        "issue_watcher.py" in title and '"run"' in title
+    )
 
 
 def ensure_coordinator(
@@ -707,7 +715,7 @@ def ensure_coordinator(
     existing = [
         item
         for item in terminals.get("result", {}).get("terminals", [])
-        if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+        if is_coordinator(item) and item.get("connected")
     ]
     if len(existing) == 1:
         return {"status": "running", "terminal": existing[0].get("handle")}
@@ -879,7 +887,7 @@ def close_coordinators(config: dict[str, Any]) -> int:
         return 0
     closed = 0
     for item in terminals.get("result", {}).get("terminals", []):
-        if item.get("title") == COORDINATOR_TITLE and item.get("handle"):
+        if is_coordinator(item) and item.get("handle"):
             orca_json(orca, "terminal", "close", "--terminal", item["handle"])
             closed += 1
     return closed
