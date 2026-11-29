@@ -3,6 +3,7 @@
 // navigation share the exact same action dispatch path.
 
 import type {
+  AgentLaunchConfig,
   BoardSnapshot,
   CompletedItem,
   InProgressItem,
@@ -44,6 +45,10 @@ export type ModalState =
       type: 'settings'
       defaultAgent: string
       allowedAgents: string[]
+      agentIds: string[]
+      agentLaunch: AgentLaunchConfig
+      modelInput: { agent: string; text: string } | null
+      modelPicker: { models: string[]; cursor: number } | null
       cursor: number
       saving: boolean
     }
@@ -868,36 +873,58 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   const iw = mw - 4
 
   if (modal.type === 'settings') {
-    const installed = state.snapshot?.installedAgents ?? []
-    const ids = Array.from(
-      new Set([
-        ...installed.map((a) => a.id),
-        ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
-      ])
-    )
-    buf.writeText(
-      ix,
-      my + 2,
-      '↑↓ 选择 · Enter 设为默认 · Space 切换允许',
-      PALETTE.dim,
-      iw
-    )
-    const listH = Math.max(2, mh - 7)
-    for (let i = 0; i < Math.min(ids.length, listH); i += 1) {
+    if (modal.modelInput) {
+      const { agent, text } = modal.modelInput
+      const example = agent === 'pi' ? '（provider/id）' : ''
+      buf.writeText(ix, my + 2, `${agent} 的模型${example}`, PALETTE.bright, iw)
+      buf.writeText(ix, my + 3, 'Enter 确认 · Esc 返回 · Ctrl+U 清空', PALETTE.dim, iw)
+      buf.drawHLine(ix, my + 4, iw, PALETTE.borderActive)
+      buf.writeText(ix, my + 5, '❯', PALETTE.accentBold, 2)
+      const inputW = Math.max(1, iw - 2)
+      const lines = wrapTextToWidth(text, inputW, 2)
+      lines.forEach((line, i) => {
+        buf.writeText(ix + 2, my + 5 + i, line, PALETTE.text, inputW)
+      })
+      const pos = computeInputCursor(lines, ix + 2, my + 5, inputW)
+      buf.setCursor(pos.x, pos.y)
+      return
+    }
+    const picker = modal.modelPicker
+    const ids = picker?.models ?? modal.agentIds
+    const cursor = picker?.cursor ?? modal.cursor
+    if (picker) {
+      buf.writeText(ix, my + 2, 'Pi 模型', PALETTE.bright, iw)
+      buf.writeText(ix, my + 3, '↑↓ 选择 · Enter 确认 · Esc 返回', PALETTE.dim, iw)
+    } else {
+      buf.writeText(ix, my + 2, '↑↓ 选择 · Enter 设为默认 · Space 切换允许', PALETTE.dim, iw)
+      const modelAction = ids[cursor] === 'pi' && state.snapshot?.piModels ? '选择' : '编辑'
+      buf.writeText(ix, my + 3, `M ${modelAction}模型 · E 切换 Effort · Ctrl+S 保存`, PALETTE.dim, iw)
+    }
+    const listH = Math.max(0, mh - 7)
+    const first = Math.max(0, cursor - listH + 1)
+    for (let i = first; i < Math.min(ids.length, first + listH); i += 1) {
       const id = ids[i]
-      const rowY = my + 4 + i
-      const isCur = i === modal.cursor
-      const isDef = id === modal.defaultAgent
-      const isAllowed = modal.allowedAgents.includes(id)
+      const rowY = my + 4 + i - first
+      const isCur = i === cursor
       const st = isCur ? PALETTE.bright : PALETTE.text
       const prefix = isCur ? '❯ ' : '  '
       let cx = ix
       cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim)
-      const line = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]  ${id}`
+      if (picker) {
+        buf.writeText(cx, rowY, id || '預設 / default', st, iw - (cx - ix))
+        continue
+      }
+      const isDef = id === modal.defaultAgent
+      const isAllowed = modal.allowedAgents.includes(id)
+      const launch = modal.agentLaunch[id]
+      const status = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]`
+      const effort = launch?.effort ?? '默认'
+      const model = launch?.model ?? '默认'
+      const line = `${status}  ${id}  Effort: ${effort}  模型: ${model}`
       buf.writeText(cx, rowY, line, st, iw - (cx - ix))
       buf.addHitBox(ix, rowY, iw, 1, 'settings-click-agent', i)
     }
+    if (picker) return
     const footerY = my + mh - 2
     let fx = ix
     fx +=

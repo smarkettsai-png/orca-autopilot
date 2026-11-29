@@ -118,6 +118,8 @@ export type InstalledAgent = {
   isDefault: boolean
 }
 
+export type AgentLaunchConfig = Record<string, { model: string; effort?: string }>
+
 export type BoardSnapshot = {
   projectName: string
   repository: string | null
@@ -128,6 +130,7 @@ export type BoardSnapshot = {
   defaultAgent: string | null
   allowedAgents: string[]
   installedAgents: InstalledAgent[]
+  piModels?: string[] | null
   preferredAgent: string
   syncedAt: string
   error: string | null

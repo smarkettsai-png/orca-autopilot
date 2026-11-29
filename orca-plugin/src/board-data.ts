@@ -19,6 +19,7 @@ import { promisify } from 'node:util'
 import { parseRepositorySlug } from './issue-input'
 import type { DirectIssueInput, PublicAttachment } from './issue-input'
 import type {
+  AgentLaunchConfig,
   AttachmentPayload,
   BoardSnapshot,
   BranchSyncStatus,
@@ -75,6 +76,7 @@ export type AutopilotConfigInfo = {
   runtimeAdminPath: string
   defaultAgent: string | null
   allowedAgents: string[]
+  agentLaunch?: AgentLaunchConfig
   label: string | null
   maxConcurrentWorkers: number | null
   maxAttempts: number | null
@@ -165,7 +167,11 @@ export function findAutopilotConfigForRepo(
           require_ci?: boolean
           worker_mode?: string
         }
-        orca?: { default_agent?: string; allowed_agents?: string[] }
+        orca?: {
+          default_agent?: string
+          allowed_agents?: string[]
+          agent_launch?: AgentLaunchConfig
+        }
         scheduler?: { backend?: string; automation_id?: string }
         repositories?: Array<{ repository?: string; repo_path?: string; labels?: string[] }>
       }
@@ -210,6 +216,7 @@ export function findAutopilotConfigForRepo(
           runtimeAdminPath: join(dir, 'runtime', 'autopilot_admin.py'),
           defaultAgent,
           allowedAgents,
+          agentLaunch: raw.orca?.agent_launch ?? {},
           label: entry.labels?.[0]?.trim() || null,
           maxConcurrentWorkers:
             typeof raw.max_concurrent_workers === 'number' ? raw.max_concurrent_workers : null,
@@ -321,6 +328,26 @@ export async function listInstalledAgents(
   }
 }
 
+// shortcut: Read the TUI host's Pi settings, even when the Agent runs on a remote SSH host.
+export function readPiModels(
+  agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')
+): string[] | null {
+  try {
+    const settings = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8'))
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null
+    const { enabledModels = [], defaultProvider, defaultModel } = settings
+    if (!Array.isArray(enabledModels) || enabledModels.some((model) => typeof model !== 'string' || !model.trim())) return null
+    if (defaultProvider !== undefined && typeof defaultProvider !== 'string') return null
+    if (defaultModel !== undefined && typeof defaultModel !== 'string') return null
+
+    const models = new Set<string>(enabledModels)
+    if (defaultProvider && defaultModel) models.add(`${defaultProvider}/${defaultModel}`)
+    return [...models]
+  } catch {
+    return null
+  }
+}
+
 export async function resolvePreferredAgent(
   autopilotDefaultAgent: string | null,
   runner: CommandRunner = defaultRunner,
@@ -341,6 +368,7 @@ export function buildAutopilotInstallArgs(params: {
   repoPath: string
   defaultAgent: string
   allowedAgents?: string[]
+  agentLaunch?: AgentLaunchConfig
   workerMode?: 'standard' | 'lite' | null
   existing?: AutopilotConfigInfo | null
 }): string[] {
@@ -356,6 +384,14 @@ export function buildAutopilotInstallArgs(params: {
   )
   for (const agentId of extraAllowed) {
     args.push('--allow-agent', agentId)
+  }
+  if (params.agentLaunch) {
+    const entries = Object.entries(params.agentLaunch)
+    if (entries.length === 0) args.push('--clear-agent-launch')
+    for (const [agent, { model, effort }] of entries) {
+      args.push('--agent-model', `${agent}=${model}`)
+      if (effort) args.push('--agent-effort', `${agent}=${effort}`)
+    }
   }
 
   if (existing) {

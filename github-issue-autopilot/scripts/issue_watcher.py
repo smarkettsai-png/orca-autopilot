@@ -193,6 +193,10 @@ def load_config(path: Path) -> dict[str, Any]:
         raise WatcherError("orca.allowed_agents must be a non-empty string array")
     if default_agent not in allowed_agents:
         raise WatcherError("orca.default_agent must be included in orca.allowed_agents")
+    try:
+        orca_platform.validate_agent_launch(orca.get("agent_launch", {}))
+    except ValueError as exc:
+        raise WatcherError(str(exc)) from exc
     setup = orca.get("setup", "run")
     if not isinstance(setup, str) or setup not in {"run", "skip", "inherit"}:
         raise WatcherError("orca.setup must be run, skip, or inherit")
@@ -1547,6 +1551,8 @@ def command(
                 env=environment,
                 check=False,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
@@ -2724,6 +2730,12 @@ def dispatch_one(
         )
         task_id = candidate_task_id
         agent = select_agent(issue, config)
+        launch = config["orca"].get("agent_launch", {}).get(agent, {})
+        launch_args = []
+        if model := launch.get("model"):
+            launch_args.extend(("--model", model))
+            if effort := launch.get("effort"):
+                launch_args.extend(("--effort", effort))
         base_branch = preferred_worktree_base_branch(repository["repo_path"])
         base_args = ("--base-branch", base_branch) if base_branch else ()
         start_comment = (
@@ -2756,6 +2768,7 @@ def dispatch_one(
             config["orca"]["setup"],
             "--timeout-ms",
             "60000",
+            *launch_args,
         )
         worker_started = True
         dispatch_id = nested_value(

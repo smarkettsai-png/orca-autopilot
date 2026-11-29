@@ -22,6 +22,7 @@ import {
   mergeBoardItems,
   normalizePullRequests,
   parseGithubRepoFromRemote,
+  readPiModels,
   resolvePreferredAgent,
   saveAttachmentsLocally,
   summarizePrChecks,
@@ -365,6 +366,30 @@ test('listInstalledAgents parses Orca CLI JSON and deduplicates ids', async () =
   assert.equal(empty.length, 0)
 })
 
+test('readPiModels preserves enabled model order and deduplicates the configured default', (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-model-settings-'))
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }))
+  const settingsPath = join(agentDir, 'settings.json')
+  const enabledModels = ['magpie/codex/gpt-6.1-terra', 'openai/gpt-5']
+  writeFileSync(settingsPath, JSON.stringify({ enabledModels, defaultProvider: 'openai', defaultModel: 'gpt-5' }))
+  assert.deepEqual(readPiModels(agentDir), enabledModels)
+  writeFileSync(settingsPath, JSON.stringify({ enabledModels, defaultProvider: 'openai', defaultModel: 'gpt-5-mini' }))
+  assert.deepEqual(readPiModels(agentDir), [...enabledModels, 'openai/gpt-5-mini'])
+})
+
+test('readPiModels returns null for missing or malformed settings', (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-model-settings-'))
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }))
+  assert.equal(readPiModels(agentDir), null)
+  const settingsPath = join(agentDir, 'settings.json')
+  for (const content of ['{', '[]', '{"enabledModels":[1]}']) {
+    writeFileSync(settingsPath, content)
+    assert.equal(readPiModels(agentDir), null)
+  }
+  writeFileSync(settingsPath, '{}')
+  assert.deepEqual(readPiModels(agentDir), [])
+})
+
 test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopilotInstallArgs preserves them', () => {
   const stateRoot = mkdtempSync(join(tmpdir(), 'autopilot-config-test-'))
   try {
@@ -387,7 +412,8 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
         },
         orca: {
           default_agent: 'codex',
-          allowed_agents: ['codex', 'claude']
+          allowed_agents: ['codex', 'claude'],
+          agent_launch: { pi: { model: 'openai/gpt-5', effort: 'off' } }
         },
         repositories: [
           {
@@ -403,6 +429,7 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
     const found = findAutopilotConfigForRepo('/Users/demo/project', 'owner/demo', stateRoot)
     assert.equal(found?.defaultAgent, 'codex')
     assert.deepEqual(found?.allowedAgents, ['codex', 'claude'])
+    assert.deepEqual(found?.agentLaunch, { pi: { model: 'openai/gpt-5', effort: 'off' } })
     assert.equal(found?.publication, 'pr-only')
     assert.equal(found?.requireCi, false)
 
@@ -441,6 +468,18 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
       '--pre-merge-command',
       'npm test',
       '--no-require-ci'
+    ])
+
+    const settings = { adminScript: '/scripts/autopilot_admin.py', repoPath: '/project', defaultAgent: 'pi' }
+    const launchArgs = buildAutopilotInstallArgs({
+      ...settings,
+      agentLaunch: { ...found?.agentLaunch, codex: { model: 'gpt-5' } }
+    })
+    assert.deepEqual(launchArgs.slice(6), [
+      '--agent-model', 'pi=openai/gpt-5', '--agent-effort', 'pi=off', '--agent-model', 'codex=gpt-5'
+    ])
+    assert.deepEqual(buildAutopilotInstallArgs({ ...settings, agentLaunch: {} }).slice(6), [
+      '--clear-agent-launch'
     ])
 
     const liteArgs = buildAutopilotInstallArgs({

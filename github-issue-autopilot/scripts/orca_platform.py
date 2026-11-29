@@ -6,6 +6,7 @@ import ctypes
 import ntpath
 import os
 import posixpath
+import re
 import shlex
 import socket
 import sys
@@ -19,6 +20,32 @@ PathStyle = Literal["posix", "windows"]
 RUNTIME_FILES: tuple[str, ...] = (
     "autopilot_admin.py", "issue_watcher.py", "orca_platform.py",
 )
+
+
+PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+
+def validate_agent_launch(value: object) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("orca.agent_launch must be an object")
+    for agent, launch in value.items():
+        if not isinstance(agent, str) or not agent.strip():
+            raise ValueError("orca.agent_launch keys must be non-empty agent IDs")
+        field = f"orca.agent_launch.{agent}"
+        if not isinstance(launch, dict):
+            raise ValueError(f"{field} must be an object")
+        model = launch.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"{field}.model must be a non-empty string")
+        if agent == "pi" and not re.fullmatch(r"[^/\s]+/[^/\s]+(?:/[^/\s]+)*", model):
+            raise ValueError(f"{field}.model must use provider/id format")
+        if "effort" in launch:
+            effort = launch["effort"]
+            if not isinstance(effort, str) or not effort.strip():
+                raise ValueError(f"{field}.effort must be a non-empty string")
+            if agent == "pi" and effort not in PI_EFFORTS:
+                levels = ", ".join(sorted(PI_EFFORTS))
+                raise ValueError(f"{field}.effort must be one of {levels}")
 
 
 class UnsafeCommandArgument(ValueError):

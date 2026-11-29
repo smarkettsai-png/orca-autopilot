@@ -86,6 +86,8 @@ def github_token() -> str | None:
             [gh, "auth", "token"],
             check=False,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=10,
@@ -387,7 +389,9 @@ def unpack_and_validate(
         if not (bundle / skill / "SKILL.md").is_file():
             raise UpdateError(f"release is missing {skill}/SKILL.md")
     installed_version = (
-        (bundle / "github-issue-workflow-update" / "VERSION").read_text().strip()
+        (bundle / "github-issue-workflow-update" / "VERSION")
+        .read_text(encoding="utf-8")
+        .strip()
     )
     if version_text(installed_version) != release["version"]:
         raise UpdateError("updater VERSION does not match the release")
