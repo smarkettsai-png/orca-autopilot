@@ -10,6 +10,8 @@
 
 An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: file an Issue in plain language, let Agents fix it in isolated worktrees with independent review, PR creation, conflict resolution, and auto-merge, while surfacing only human decisions in a Needs You queue.
 
+> **Windows / Linux fork**：本仓库 [smarkettsai-png/orca-autopilot](https://github.com/smarkettsai-png/orca-autopilot) fork 自 [Niall-Young/orca-autopilot](https://github.com/Niall-Young/orca-autopilot)，目标平台为 Windows 11 桌面版 Orca 与经 Orca SSH relay 连接的 Linux 服务器，不再支持 macOS。This repository is a Windows 11 / Linux-server fork; macOS is no longer supported.
+
 [中文](#中文) | [English](#english)
 
 ---
@@ -29,14 +31,29 @@ An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: 
   → 仅将提问、权限审批、冲突熔断或待验收项推送到「待处理」队列与 Orca 状态栏
 ```
 
-- **极简 Orca 插件**（`orca-plugin/`）：在 Orca 状态栏实时展示 `Autopilot · N 待处理` 徽标与桌面通知，点击状态栏或按 `Cmd+Shift+I` 一键在终端标签页打开控制台。
+- **极简 Orca 插件**（`orca-plugin/`）：在 Orca 状态栏实时展示 `Autopilot · N 待处理` 徽标与桌面通知，点击状态栏或按 `Ctrl+Shift+I` 一键在终端标签页打开控制台。
 - **纯终端 TUI 控制台**（`orca-autopilot`）：零外部依赖的原生全屏终端界面（无 Webview 开销），支持鼠标点击、滚轮、拖拽文件与粘贴截图，在任意项目目录秒开。
 - **四个可独立组合的底层 Skill**：`github-issue-handoff`（规范提单）、`github-issue-repair`（受控修复）、`github-issue-autopilot`（本地自动调度器）与 `github-issue-workflow-update`（稳定 Release 更新器），既驱动插件闭环，也可在 Agent 会话中单独调用。
+
+### Windows / Linux fork 说明
+
+- **平台**：Windows 11（Git Bash 或 PowerShell）与 Linux 服务器。Linux 服务器上的仓库通过 Orca SSH relay 打开，Autopilot 在服务器的 relay 终端中安装与运行；Windows 端的状态栏和控制台读取远端工作区。
+- **Orca CLI 名称**：Windows 使用 `orca`，Linux 默认使用 `orca-ide`；可用环境变量 `ORCA_CLI_COMMAND` 覆盖。
+- **排程**：已移除 macOS LaunchAgent，排程只使用 Orca Automation。Automation 记录创建它的主机，`show`/`edit`/`remove` 必须在同一主机执行。旧版安装请在原主机删除旧排程后重新执行 `install`。
+- **运行时**：TUI 只支持 Bun（不再支持 Node.js 运行 TUI）；Python 需要 3.9 或更高版本，Windows 上由 `py -3` 启动。
+- **合并前命令（D7）**：`policy.pre_merge_commands` 默认不会带着你的 GitHub 凭据执行。只有设置 `pre_merge.allow_same_user_credentials: true` 并给出大于零的 `pre_merge.timeout_seconds` 才会启用；这只是显式授权，不是隔离。
+- **CI 门禁（D8）**：`policy.require_ci: true` 时，必须在 `policy.required_checks` 列出 GitHub 检查名称，所有检查都要在已验证的 commit SHA 上成功；列表为空时 PR 保持等待。不需要 CI 时设 `policy.require_ci: false`。
+- **提交回执**：标准模式下，Worker 提交的每个 commit 都要用 `run_state.py receipt --run-id <id> --kind commit --key <sha> --value <sha>` 记录，HEAD 不在回执中则拒绝发布。lite 模式没有回执，只检查 HEAD 一致。
+- **发布验证**：Release 只由 `v*.*.*` tag 触发，并附带 GitHub artifact attestation。更新器会先校验 SHA-256 与 attestation 再安装。也可以手动验证：
+
+```sh
+gh attestation verify github-issue-workflow-full-vX.Y.Z.tar.gz --repo smarkettsai-png/orca-autopilot --signer-workflow smarkettsai-png/orca-autopilot/.github/workflows/release.yml
+```
 
 ### 核心能力
 
 #### 1. 纯终端控制台 TUI（`orca-autopilot`）
-- **对话式底部输入框**：固定单行输入，长文本横向滚动，`Shift+Enter` 换行；支持 `Ctrl+V` 粘贴 macOS 剪贴板截图与拖入文件路径，附件以内联 `[Image #1]` / `[File #1]` 标识符展示，按 `Backspace` 可整块删除。
+- **对话式底部输入框**：固定单行输入，长文本横向滚动，`Shift+Enter` 换行；支持粘贴或拖入图片/文件路径，附件以内联 `[Image #1]` / `[File #1]` 标识符展示，按 `Backspace` 可整块删除。
 - **三模式提单/直改与类型切换**：默认以 `✓ handoff 规范提单` 唤起 `github-issue-handoff` 查重并套用模板；可点击底部状态栏或执行 `/direct` 切换为 `○ direct 快速直提`，或执行 `/local` 切换为 `⚡ local 本地直改`（不建 Issue/worktree/独立 Review，直接在当前分支新开单会话开发并自动 commit、rebase、push，同时写入本地直改锁防止与后台自动合并分叉）；按 `Shift+Tab` 或点击可在「新功能 / 修 Bug / 体验优化」间切换。
 - **内联斜杠命令**：输入 `/` 展开 Claude Code 风格命令菜单（`/bug`、`/feature`、`/polish`、`/handoff`、`/direct`、`/local`、`/lite`、`/agent`、`/refresh`、`/issues`、`/prs`、`/autopilot`、`/stop`、`/paste`、`/title`、`/clear`、`/quit`），其中 `/lite` 可一键切换后台单会话轻量模式省 Token，`/title`（或启动参数 `--title`）可自定义当前终端标签名称，顶部状态徽标支持一键暂停/恢复自动处理循环。
 - **双视图与「待处理」介入队列**：支持 Issues（进行中 / 已完成，含 `/local` 本地直改与主仓库手动本地会话，支持锁文件重启恢复）与 PRs（打开中 / 历史、CI 与冲突状态）切换；右侧「待处理」集中汇总 Agent 提问/权限审批、纯文字停顿追问、提单/本地直改中断或卡死告警、本地会话报错或未收尾停顿、待验收任务、本地分支分叉冲突（「一键自动合并」）以及 `gh` 鉴权/Autopilot 停摆告警，支持一键同意、回复（可附截图/文件）、重试/放弃、重新提单/重新直改与忽略。
@@ -59,7 +76,7 @@ An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: 
 
 - 正在运行的 Orca（状态栏插件需要 Orca **1.4.259** 或更高版本），以及至少一个可由 Orca 启动的 Agent（如 Codex、Claude、OMP）
 - 已登录认证的 GitHub CLI（`gh`）
-- Python 3，以及 Bun（推荐）或 Node.js >= 22
+- Python 3.9+，以及 [Bun](https://bun.sh)（TUI 唯一支持的运行时）
 
 #### 一键安装（插件 + 终端命令 + 全部内置 Skill）
 
@@ -68,17 +85,20 @@ An Orca plugin and pure-terminal console for unattended GitHub Issue autopilot: 
 无需克隆仓库，直接执行一条 Orca 原生命令并按提示授权即可：
 
 ```sh
-orca plugin install Niall-Young/orca-autopilot
+orca plugin install smarkettsai-png/orca-autopilot
 ```
 
 插件首次激活时会自动把内置的 4 个 Agent Skill 同步到本机已检测到的 Agent 运行时（`~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills`、`~/.gemini/antigravity-cli/skills`），并在 `~/.local/bin` 创建 `orca-autopilot` 终端命令；后续可直接运行 `orca-autopilot update` 一行命令全量升级（也可使用 `orca plugin update` 升级插件）。
 
 **方式二：从 Release 完整包或源码离线安装**
 
-从 [GitHub Releases](https://github.com/Niall-Young/orca-autopilot/releases/latest) 下载 `github-issue-workflow-full-vX.Y.Z.tar.gz`（或 `git clone` 仓库），在目录内执行：
+从 [GitHub Releases](https://github.com/smarkettsai-png/orca-autopilot/releases/latest) 下载 `github-issue-workflow-full-vX.Y.Z.tar.gz`（或 `git clone` 仓库），在目录内执行：
 
 ```sh
-./scripts/orca-autopilot --install
+# Linux 服务器（在 Orca relay 终端中执行）
+python3 scripts/orca-autopilot --install
+# Windows
+py -3 scripts/orca-autopilot --install
 ```
 
 安装器会自动把运行文件独立复制到 `~/.local/share/orca-autopilot/`、链接 `~/.local/bin/orca-autopilot`（含兼容别名 `orca-board`）、安装全部 4 个内置 Skill，并调用 `orca plugin install` 正式安装插件。**安装完成后可安全删除源码或解压目录**。
@@ -88,12 +108,12 @@ orca plugin install Niall-Young/orca-autopilot
 - `--no-plugin` / `--no-skills`：按需跳过 Orca 插件或内置 Skill 安装；
 - `--install-dir` / `--bin-dir` / `--skills-dir`：自定义安装目标路径。
 
-> 请确保 `~/.local/bin` 在 `PATH` 中。从旧版本升级时，如运行时残留旧版 `github-issue-creator/` 目录，请手动删除避免与 `github-issue-handoff/` 冲突；安装完成后建议重启 Agent 会话以加载最新 Skill。
+> 请确保 `~/.local/bin` 在 `PATH` 中（Windows 为 `%USERPROFILE%\.local\bin`，命令以 `orca-autopilot.cmd` 形式安装）。从旧版本升级时，如运行时残留旧版 `github-issue-creator/` 目录，请手动删除避免与 `github-issue-handoff/` 冲突；安装完成后建议重启 Agent 会话以加载最新 Skill。
 
 #### 打开与运行
 
 安装完成后，任选一种方式即可进入控制台：
-- 在 Orca 底部状态栏点击 **Autopilot**，或按快捷键 **`Cmd+Shift+I`**；
+- 在 Orca 底部状态栏点击 **Autopilot**，或按快捷键 **`Ctrl+Shift+I`**；
 - 在**任意项目目录的终端**直接运行：
 
 ```sh
@@ -108,7 +128,7 @@ orca-autopilot
 orca-autopilot update
 ```
 
-该命令（等价于 `orca-autopilot --update`）会自动从 GitHub 最新稳定 Release 下载并校验 SHA-256，一站式更新运行文件、CLI、全部 4 个内置 Skill、Orca 插件，并刷新已安装仓库的 Autopilot runtime。本地源码调试时可用 `orca-autopilot update --from /path/to/repo` 直接同步。
+该命令（等价于 `orca-autopilot --update`）会自动从 GitHub 最新稳定 Release 下载并校验 SHA-256 与 attestation，一站式更新运行文件、CLI、全部 4 个内置 Skill、Orca 插件，并刷新已安装仓库的 Autopilot runtime。本地源码调试时可用 `orca-autopilot update --from /path/to/repo` 直接同步。
 
 ### 使用方法
 
@@ -120,7 +140,7 @@ orca-autopilot update
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | 提交需求 / 换行 |
 | `Shift+Tab` | 轮询切换 Issue 类型（新功能 / 修 Bug / 体验优化） |
-| `Ctrl+V` 或拖入文件 | 粘贴 macOS 剪贴板截图或附加文件（生成 `[Image #1]` / `[File #1]`） |
+| 粘贴或拖入文件路径 | 附加图片或文件（生成 `[Image #1]` / `[File #1]`） |
 | `/bug` `/feature` `/polish` | 切换类型或直接附带描述提单 |
 | `/handoff` `/direct` `/local` | 切换「Skill 规范提单」「快速直提」与「本地直改（自动防分叉）」 |
 | `/lite` | 切换后台单会话轻量模式省 Token（`/lite on\|off`） |
@@ -173,7 +193,7 @@ $github-issue-repair https://github.com/owner/repo
 orca-autopilot update
 ```
 
-- **一键全量更新（推荐）**：`orca-autopilot update`（等价于 `orca-autopilot --update`）会自动从 `Niall-Young/orca-autopilot` 拉取最新稳定 Release 并校验 SHA-256，一站式更新运行文件、CLI、全部 4 个内置 Skill、Orca 插件，并同步刷新已安装仓库的 Autopilot runtime；本地源码调试时可执行 `orca-autopilot update --from /path/to/repo`。
+- **一键全量更新（推荐）**：`orca-autopilot update`（等价于 `orca-autopilot --update`）会自动从 `smarkettsai-png/orca-autopilot` 拉取最新稳定 Release 并校验 SHA-256 与 attestation，一站式更新运行文件、CLI、全部 4 个内置 Skill、Orca 插件，并同步刷新已安装仓库的 Autopilot runtime；本地源码调试时可执行 `orca-autopilot update --from /path/to/repo`。
 - **在 Agent 会话中按需检查或仅更新 Skill**：如果只想只读检查版本，或在对话中更新四个官方 Skill 与已安装的 Autopilot runtime，可显式调用 `github-issue-workflow-update`：
 
 ```sh
@@ -201,7 +221,8 @@ $github-issue-workflow-update 更新 issue-workflow
 ├── github-issue-autopilot/        # 自动发现、依赖调度、并发修复与 PR 自动合并引擎
 ├── github-issue-workflow-update/  # 稳定 Release 检查与事务式更新 Skill
 ├── tests/                         # CLI、修复账本、自动调度与更新器单元测试
-├── .github/workflows/release.yml  # Tag 触发测试、构建并发布稳定包
+├── .github/workflows/ci.yml       # Windows 与 Ubuntu 矩阵测试
+├── .github/workflows/release.yml  # Tag 触发测试、构建、attestation 并发布稳定包
 ├── ROADMAP.md                     # 分阶段演进路线图
 └── LICENSE                        # MIT 许可证
 ```
@@ -209,8 +230,8 @@ $github-issue-workflow-update 更新 issue-workflow
 ### 开发与验证
 
 ```sh
-# 1. 运行 Python 单元测试（CLI、账本、调度器、更新器）
-python3 -m unittest discover -s tests -v
+# 1. 一次运行全部检查（Python 测试、pyright、ruff、tsc、Bun 测试）
+python scripts/check.py
 
 # 2. 验证 Orca 插件与 TUI 测试
 bun test ./orca-plugin/src
@@ -251,14 +272,29 @@ Plain-language request (TUI / Skill)
   → Surface only questions, permission prompts, conflict circuit-breaks, or review-ready items in Needs You & Orca status bar
 ```
 
-- **Minimal Orca Plugin** (`orca-plugin/`): shows a live `Autopilot · N 待处理` status-bar badge and desktop notifications, and opens the terminal console in an Orca tab on click or `Cmd+Shift+I`.
-- **Pure-Terminal TUI Console** (`orca-autopilot`): zero-dependency full-screen ANSI terminal UI (zero webview overhead) with SGR 1006 mouse click/scroll, file drag-and-drop, and clipboard screenshot paste, launchable in any project terminal.
+- **Minimal Orca Plugin** (`orca-plugin/`): shows a live `Autopilot · N 待处理` status-bar badge and desktop notifications, and opens the terminal console in an Orca tab on click or `Ctrl+Shift+I`.
+- **Pure-Terminal TUI Console** (`orca-autopilot`): zero-dependency full-screen ANSI terminal UI (zero webview overhead) with SGR 1006 mouse click/scroll and file drag-and-drop, launchable in any project terminal.
 - **Four Composable Skills**: `github-issue-handoff`, `github-issue-repair`, `github-issue-autopilot`, and `github-issue-workflow-update` power the automated loop and can also be invoked directly in any Agent session.
+
+### Windows / Linux Fork Notes
+
+- **Platforms**: Windows 11 (Git Bash or PowerShell) and Linux servers. Repositories on a Linux server are opened through the Orca SSH relay; Autopilot is installed and runs in the server's relay terminal, while the Windows status bar and console read the remote workspace.
+- **Orca CLI name**: `orca` on Windows, `orca-ide` by default on Linux; override with the `ORCA_CLI_COMMAND` environment variable.
+- **Scheduling**: the macOS LaunchAgent is gone; scheduling uses Orca Automation only. An Automation records the host that created it, and `show`/`edit`/`remove` must run on that host. For older installs, remove the old schedule on its original host and rerun `install`.
+- **Runtimes**: the TUI runs on Bun only (Node.js is no longer supported for the TUI); Python 3.9+ is required, launched as `py -3` on Windows.
+- **Pre-merge commands (D7)**: `policy.pre_merge_commands` do not run with your GitHub credentials by default. They are enabled only with `pre_merge.allow_same_user_credentials: true` and a positive `pre_merge.timeout_seconds`. This is an explicit opt-in, not isolation.
+- **CI gate (D8)**: with `policy.require_ci: true`, list GitHub check names in `policy.required_checks`; every check must succeed on the verified commit SHA. An empty list keeps the PR pending. Set `policy.require_ci: false` if you do not need CI.
+- **Commit receipts**: in standard mode, workers record every commit with `run_state.py receipt --run-id <id> --kind commit --key <sha> --value <sha>`; publication is refused when HEAD is not among the receipts. Lite mode has no receipts and only checks that HEAD matches.
+- **Release verification**: Releases are created only by `v*.*.*` tags and carry a GitHub artifact attestation. The updaters check SHA-256 and the attestation before installing. To verify manually:
+
+```sh
+gh attestation verify github-issue-workflow-full-vX.Y.Z.tar.gz --repo smarkettsai-png/orca-autopilot --signer-workflow smarkettsai-png/orca-autopilot/.github/workflows/release.yml
+```
 
 ### Features
 
 #### 1. Pure-Terminal TUI Console (`orca-autopilot`)
-- **Chat-style persistent composer**: single-row input with horizontal scroll and `Shift+Enter` newlines; supports `Ctrl+V` macOS clipboard screenshot paste and dragged file paths as inline `[Image #1]` / `[File #1]` tokens deleted atomically with `Backspace`.
+- **Chat-style persistent composer**: single-row input with horizontal scroll and `Shift+Enter` newlines; supports pasted or dragged image/file paths as inline `[Image #1]` / `[File #1]` tokens deleted atomically with `Backspace`.
 - **Three submission/dev modes & kind cycling**: defaults to `✓ handoff 规范提单` (deduplication + template enforcement via `github-issue-handoff`), switchable via the footer toggle or slash commands to `○ direct 快速直提` (`/direct`) or `⚡ local 本地直改` (`/local`, launching a single-session agent directly on the current local branch with automatic commit/rebase/push and a local-dev merge guard lock); press `Shift+Tab` or click to cycle through Feature / Bug / Polish.
 - **Inline slash commands**: type `/` for a Claude Code-style menu (`/bug`, `/feature`, `/polish`, `/handoff`, `/direct`, `/local`, `/lite`, `/agent`, `/refresh`, `/issues`, `/prs`, `/autopilot`, `/stop`, `/paste`, `/title`, `/clear`, `/quit`), including `/lite` to toggle single-session lite worker mode, `/title` (or `--title` on launch) to customize the terminal tab name, plus clickable header badges to pause or resume the autopilot loop.
 - **Dual views & Needs You queue**: switch between Issues (In Progress / Completed, including `/local` direct-dev sessions with lock-file restart recovery and manually opened local Agent sessions in the primary repo) and Pull Requests (Open / Merged & Closed with CI and conflict indicators); the Needs You pane aggregates agent questions/permission prompts, plain-text pauses, stalled or interrupted handoff/local-dev alerts, local session error or unfinished-lock pauses, manual-review tasks, diverged/conflicting local-branch alerts (with one-click auto-merge), and `gh` auth or stalled-Autopilot health alerts with one-click approve, reply (with attachments), retry/discard, resubmit/retry-local, and dismiss actions.
@@ -281,7 +317,7 @@ Plain-language request (TUI / Skill)
 
 - A running Orca instance (**1.4.259+** for the status-bar plugin) and at least one Agent Orca can launch (such as Codex, Claude, or OMP)
 - An authenticated GitHub CLI (`gh`)
-- Python 3, plus Bun (recommended) or Node.js >= 22
+- Python 3.9+, plus [Bun](https://bun.sh) (the only supported TUI runtime)
 
 #### One-Command Install (Plugin + CLI + All Bundled Skills)
 
@@ -290,17 +326,20 @@ Plain-language request (TUI / Skill)
 No git clone required—install directly from GitHub and approve once:
 
 ```sh
-orca plugin install Niall-Young/orca-autopilot
+orca plugin install smarkettsai-png/orca-autopilot
 ```
 
 On first activation, the plugin automatically syncs all four bundled Skills (`github-issue-handoff`, `github-issue-repair`, `github-issue-autopilot`, `github-issue-workflow-update`) into every detected local Agent skill directory (`~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`, `~/.gemini/antigravity-cli/skills`) and links `orca-autopilot` into `~/.local/bin`. Future full upgrades take a single command via `orca-autopilot update` (or `orca plugin update` for the plugin itself).
 
 **Option 2: Offline install from a Release bundle or source checkout**
 
-Download `github-issue-workflow-full-vX.Y.Z.tar.gz` from [GitHub Releases](https://github.com/Niall-Young/orca-autopilot/releases/latest) (or `git clone` the repo) and run:
+Download `github-issue-workflow-full-vX.Y.Z.tar.gz` from [GitHub Releases](https://github.com/smarkettsai-png/orca-autopilot/releases/latest) (or `git clone` the repo) and run:
 
 ```sh
-./scripts/orca-autopilot --install
+# Linux server (run in the Orca relay terminal)
+python3 scripts/orca-autopilot --install
+# Windows
+py -3 scripts/orca-autopilot --install
 ```
 
 The installer copies runtime files standalone to `~/.local/share/orca-autopilot/`, links `~/.local/bin/orca-autopilot` (plus legacy alias `orca-board`), installs all four bundled Skills, and runs `orca plugin install`. **You can safely delete the cloned or extracted directory afterward.**
@@ -310,12 +349,12 @@ Optional flags (`./scripts/orca-autopilot --install`):
 - `--no-plugin` / `--no-skills`: skip Orca plugin or bundled Skill installation;
 - `--install-dir` / `--bin-dir` / `--skills-dir`: customize target directories.
 
-> Ensure `~/.local/bin` is in `PATH`. When upgrading from older versions, remove any legacy `github-issue-creator/` directory to avoid conflicts with `github-issue-handoff/`, and restart Agent sessions to pick up updated Skills.
+> Ensure `~/.local/bin` is in `PATH` (on Windows `%USERPROFILE%\.local\bin`, where the command is installed as `orca-autopilot.cmd`). When upgrading from older versions, remove any legacy `github-issue-creator/` directory to avoid conflicts with `github-issue-handoff/`, and restart Agent sessions to pick up updated Skills.
 
 #### Run
 
 Open the console using either entry point:
-- Click **Autopilot** in Orca's status bar or press **`Cmd+Shift+I`**;
+- Click **Autopilot** in Orca's status bar or press **`Ctrl+Shift+I`**;
 - Or run in **any project terminal**:
 
 ```sh
@@ -330,7 +369,7 @@ Upgrade everything in one command from any terminal:
 orca-autopilot update
 ```
 
-This command (alias for `orca-autopilot --update`) downloads and SHA-256-verifies the latest stable Release bundle from GitHub, updating runtime files, the CLI, all four bundled Skills, the Orca plugin, and installed repository Autopilot runtimes in one shot. For local source checkouts, run `orca-autopilot update --from /path/to/repo`.
+This command (alias for `orca-autopilot --update`) downloads the latest stable Release bundle from GitHub and verifies its SHA-256 and attestation, updating runtime files, the CLI, all four bundled Skills, the Orca plugin, and installed repository Autopilot runtimes in one shot. For local source checkouts, run `orca-autopilot update --from /path/to/repo`.
 
 ### Usage
 
@@ -342,7 +381,7 @@ Launch `orca-autopilot`, type your request in the bottom composer, and press `En
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | Submit request / insert newline |
 | `Shift+Tab` | Cycle Issue kind (Feature / Bug / Polish) |
-| `Ctrl+V` or drag files | Paste macOS clipboard screenshot or attach files as `[Image #1]` / `[File #1]` |
+| Paste or drag file paths | Attach images or files as `[Image #1]` / `[File #1]` |
 | `/bug` `/feature` `/polish` | Switch kind or submit directly with description |
 | `/handoff` `/direct` `/local` | Switch structured Skill handoff, fast direct Issue, or local direct-on-branch dev |
 | `/lite` | Toggle single-session lite worker mode to save tokens (`/lite on\|off`) |
@@ -395,7 +434,7 @@ Updates never run automatically in the background. **The recommended way is a si
 orca-autopilot update
 ```
 
-- **One-command full update (recommended)**: `orca-autopilot update` (equivalent to `orca-autopilot --update`) downloads the latest stable Release from `Niall-Young/orca-autopilot`, verifies SHA-256, and updates runtime files, the CLI, all four bundled Skills, the Orca plugin, and installed repository Autopilot runtimes in one step; for local source checkouts, run `orca-autopilot update --from /path/to/repo`.
+- **One-command full update (recommended)**: `orca-autopilot update` (equivalent to `orca-autopilot --update`) downloads the latest stable Release from `smarkettsai-png/orca-autopilot`, verifies SHA-256 and the attestation, and updates runtime files, the CLI, all four bundled Skills, the Orca plugin, and installed repository Autopilot runtimes in one step; for local source checkouts, run `orca-autopilot update --from /path/to/repo`.
 - **Check versions or update Skills inside an Agent session**: to run a read-only version check or update the four official Skills and installed Autopilot runtimes from chat, invoke `github-issue-workflow-update` explicitly:
 
 ```sh
@@ -423,7 +462,8 @@ $github-issue-workflow-update update issue-workflow
 ├── github-issue-autopilot/        # Auto-discovery, dependency scheduling & PR auto-merge engine
 ├── github-issue-workflow-update/  # Stable Release checker & transactional updater Skill
 ├── tests/                         # Unit tests for CLI, ledgers, scheduler, and updater
-├── .github/workflows/release.yml  # Tag-triggered testing and stable Release publishing
+├── .github/workflows/ci.yml       # Windows and Ubuntu test matrix
+├── .github/workflows/release.yml  # Tag-triggered testing, build, attestation, and Release publishing
 ├── ROADMAP.md                     # Phased evolution roadmap
 └── LICENSE                        # MIT license
 ```
@@ -431,8 +471,8 @@ $github-issue-workflow-update update issue-workflow
 ### Development and Verification
 
 ```sh
-# 1. Run Python unit tests (CLI, ledger, scheduler, updater)
-python3 -m unittest discover -s tests -v
+# 1. Run every check at once (Python tests, pyright, ruff, tsc, Bun tests)
+python scripts/check.py
 
 # 2. Validate the Orca plugin and run TUI/data tests
 bun test ./orca-plugin/src

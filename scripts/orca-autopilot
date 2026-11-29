@@ -993,7 +993,7 @@ def perform_install(
             mode_label = "开发模式" if args.dev else "正式"
             print(
                 f"Orca Autopilot {mode_label}插件已就绪"
-                "（点击状态栏或按 Cmd+Shift+I 可在终端打开控制台）。"
+                "（点击状态栏或按 Ctrl+Shift+I 可在终端打开控制台）。"
             )
         except (RuntimeError, FileNotFoundError) as exc:
             print(
