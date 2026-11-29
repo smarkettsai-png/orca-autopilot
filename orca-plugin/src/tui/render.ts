@@ -3,6 +3,7 @@
 // navigation share the exact same action dispatch path.
 
 import type {
+  AgentLaunchConfig,
   BoardSnapshot,
   CompletedItem,
   InProgressItem,
@@ -44,6 +45,9 @@ export type ModalState =
       type: 'settings'
       defaultAgent: string
       allowedAgents: string[]
+      agentIds: string[]
+      agentLaunch: AgentLaunchConfig
+      modelInput: { agent: string; text: string } | null
       cursor: number
       saving: boolean
     }
@@ -868,14 +872,23 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   const iw = mw - 4
 
   if (modal.type === 'settings') {
-    const installed = state.snapshot?.installedAgents ?? []
-    const ids = Array.from(
-      new Set([
-        ...installed.map((a) => a.id),
-        ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
-      ])
-    )
+    if (modal.modelInput) {
+      const { agent, text } = modal.modelInput
+      const example = agent === 'pi' ? '（provider/id）' : ''
+      buf.writeText(ix, my + 2, `${agent} 的模型${example}`, PALETTE.bright, iw)
+      buf.writeText(ix, my + 3, 'Enter 确认 · Esc 返回 · Ctrl+U 清空', PALETTE.dim, iw)
+      buf.drawHLine(ix, my + 4, iw, PALETTE.borderActive)
+      buf.writeText(ix, my + 5, '❯', PALETTE.accentBold, 2)
+      const inputW = Math.max(1, iw - 2)
+      const lines = wrapTextToWidth(text, inputW, 2)
+      lines.forEach((line, i) => {
+        buf.writeText(ix + 2, my + 5 + i, line, PALETTE.text, inputW)
+      })
+      const pos = computeInputCursor(lines, ix + 2, my + 5, inputW)
+      buf.setCursor(pos.x, pos.y)
+      return
+    }
+    const ids = modal.agentIds
     buf.writeText(
       ix,
       my + 2,
@@ -883,10 +896,12 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       PALETTE.dim,
       iw
     )
-    const listH = Math.max(2, mh - 7)
-    for (let i = 0; i < Math.min(ids.length, listH); i += 1) {
+    buf.writeText(ix, my + 3, 'M 编辑模型 · E 切换 Effort · Ctrl+S 保存', PALETTE.dim, iw)
+    const listH = Math.max(0, mh - 7)
+    const first = Math.max(0, modal.cursor - listH + 1)
+    for (let i = first; i < Math.min(ids.length, first + listH); i += 1) {
       const id = ids[i]
-      const rowY = my + 4 + i
+      const rowY = my + 4 + i - first
       const isCur = i === modal.cursor
       const isDef = id === modal.defaultAgent
       const isAllowed = modal.allowedAgents.includes(id)
@@ -894,7 +909,11 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       const prefix = isCur ? '❯ ' : '  '
       let cx = ix
       cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim)
-      const line = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]  ${id}`
+      const launch = modal.agentLaunch[id]
+      const status = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]`
+      const effort = launch?.effort ?? '默认'
+      const model = launch?.model ?? '默认'
+      const line = `${status}  ${id}  Effort: ${effort}  模型: ${model}`
       buf.writeText(cx, rowY, line, st, iw - (cx - ix))
       buf.addHitBox(ix, rowY, iw, 1, 'settings-click-agent', i)
     }

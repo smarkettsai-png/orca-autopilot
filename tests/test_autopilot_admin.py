@@ -1007,13 +1007,50 @@ class AutopilotAdminTests(unittest.TestCase):
             ),
             mock.patch.object(ADMIN, "ensure_label", return_value=False),
         ):
-            for _ in range(2):
-                result = ADMIN.install(
-                    self.repo, "agent-ready", "codex", ["codex"], load=False
-                )
-                config_path = Path(result["config"])
-                self.assertEqual("automation-1", result["automation_id"])
+            configured = {
+                "pi": {"model": "openai/gpt-5", "effort": "high"},
+                "codex": {"model": "gpt-5", "effort": "low"},
+            }
+            cases = [
+                (
+                    [
+                        "--agent-model",
+                        "pi=openai/gpt-5",
+                        "--agent-effort",
+                        "pi=high",
+                        "--agent-model",
+                        "codex=gpt-5",
+                        "--agent-effort",
+                        "codex=low",
+                    ],
+                    configured,
+                ),
+                ([], configured),
+                (
+                    ["--agent-model", "pi=openai/gpt-5-mini"],
+                    {"pi": {"model": "openai/gpt-5-mini"}},
+                ),
+                (["--clear-agent-launch"], {}),
+            ]
+            for flags, expected in cases:
+                argv = [
+                    "autopilot_admin.py",
+                    "install",
+                    "--repo-path",
+                    str(self.repo),
+                    "--allow-agent",
+                    "pi",
+                    "--disabled",
+                    *flags,
+                ]
+                with (
+                    mock.patch.object(ADMIN.sys, "argv", argv),
+                    mock.patch("builtins.print"),
+                ):
+                    self.assertEqual(0, ADMIN.main())
+                config_path = Path(ADMIN.build_paths(metadata["id"])["config"])
                 config = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(expected, config["orca"]["agent_launch"])
                 self.assertEqual(
                     {"id": "automation-1", "created_on": PLATFORM.host_identity()},
                     config["automation"],

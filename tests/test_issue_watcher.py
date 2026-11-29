@@ -634,13 +634,35 @@ class IssueWatcherTests(unittest.TestCase):
             )
 
     def test_dispatch_creates_orca_child_worker_with_selected_agent(self) -> None:
+        self.assert_worker_start_launch_args("codex", [])
+
+    def test_dispatch_passes_configured_model_and_effort(self) -> None:
+        self.assert_worker_start_launch_args(
+            "pi",
+            ["--model", "openai/gpt-5", "--effort", "high"],
+            {"model": "openai/gpt-5", "effort": "high"},
+        )
+
+    def test_dispatch_passes_configured_model_without_effort(self) -> None:
+        self.assert_worker_start_launch_args(
+            "pi", ["--model", "openai/gpt-5"], {"model": "openai/gpt-5"}
+        )
+
+    def assert_worker_start_launch_args(
+        self, agent: str, expected: list[str], launch: dict[str, str] | None = None
+    ) -> None:
         config = self.config()
+        if launch is not None:
+            config["orca"]["allowed_agents"].append(agent)
+            config["orca"]["agent_launch"] = {agent: launch}
         ledger = self.ledger()
         issue = self.issue()
         ledger.enqueue(issue)
         claimed = ledger.claim_next()
         assert claimed is not None
-        eligible = dict(issue, author={"login": "owner"}, labels=[])
+        eligible = dict(
+            issue, author={"login": "owner"}, labels=[{"name": f"agent:{agent}"}]
+        )
         with (
             mock.patch.object(WATCHER, "github_login", return_value="owner"),
             mock.patch.object(
@@ -664,12 +686,18 @@ class IssueWatcherTests(unittest.TestCase):
                     },
                     {"ok": True, "result": {}},
                 ],
-            ),
+            ) as orca_call,
         ):
             result = WATCHER.dispatch_one(config, ledger, "run-1", claimed)
         self.assertEqual("running", result["status"])
+        argv = orca_call.call_args_list[0].args[1:]
+        self.assertEqual(("orchestration", "worker-start"), argv[:2])
+        self.assertEqual(
+            ("--agent", agent, "--setup", "run", "--timeout-ms", "60000", *expected),
+            argv[argv.index("--agent") :],
+        )
         attempt = ledger.snapshot()["issues"][0]["attempt_history"][0]
-        self.assertEqual("codex", attempt["agent_id"])
+        self.assertEqual(agent, attempt["agent_id"])
         self.assertEqual("dispatch-1", attempt["orca_dispatch_id"])
         self.assertEqual({}, list_issues.call_args.kwargs)
 
@@ -1364,6 +1392,40 @@ class IssueWatcherTests(unittest.TestCase):
         )
         loaded = WATCHER.load_config(path)
         self.assertNotIn("activate_after", loaded["repositories"][0])
+
+    def test_load_config_validates_agent_launch(self) -> None:
+        config = self.config()
+        config["state_db"] = str(self.db)
+        config["repositories"][0]["repo_path"] = str(self.repo)
+        path = self.root / "config.json"
+        valid = [
+            {},
+            {"pi": {"model": "provider/model", "effort": "off"}},
+            {"codex": {"model": "gpt-5", "effort": "provider-default"}},
+        ]
+        for launch in valid:
+            with self.subTest(launch=launch):
+                config["orca"]["agent_launch"] = launch
+                path.write_text(json.dumps(config), encoding="utf-8")
+                loaded = WATCHER.load_config(path)
+                self.assertEqual(launch, loaded["orca"]["agent_launch"])
+
+        invalid = [
+            ([], "agent_launch must be an object"),
+            ({"pi": {"model": "  "}}, "model must be a non-empty string"),
+            ({"pi": {"effort": "low"}}, "model must be a non-empty string"),
+            ({"pi": {"model": "model"}}, "model must use provider/id"),
+            (
+                {"pi": {"model": "provider/model", "effort": "extra"}},
+                "effort must be one of",
+            ),
+        ]
+        for launch, message in invalid:
+            with self.subTest(launch=launch):
+                config["orca"]["agent_launch"] = launch
+                path.write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaisesRegex(WATCHER.WatcherError, message):
+                    WATCHER.load_config(path)
 
     def test_load_config_requires_positive_automatic_attempt_limit(self) -> None:
         config = self.config()

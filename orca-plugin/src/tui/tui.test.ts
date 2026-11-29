@@ -1067,6 +1067,84 @@ test('IssueBoardTui opens selected Issue/PR directly in browser on Enter or seco
   assert.equal(currentModalType(), 'none')
 })
 
+test('/agent shows persisted launch settings and edits the highlighted agent', () => {
+  const repoPath = join(sandboxRoot, 'agent-settings-repo')
+  const stateDir = join(sandboxRoot, 'state', 'agent-settings-repo')
+  const configPath = join(stateDir, 'autopilot.json')
+  mkdirSync(stateDir, { recursive: true })
+  const writeConfig = (model: string) => writeFileSync(configPath, JSON.stringify({
+    orca: { agent_launch: { pi: { model }, codex: { model: 'gpt-5' } } },
+    repositories: [{ repo_path: repoPath }]
+  }), 'utf8')
+  writeConfig('openai/gpt-5')
+  const tui = new IssueBoardTui(repoPath, { writeOutput: () => {} })
+  const internal = tui as unknown as {
+    state: TuiState
+    handleEvent: (event: ReturnType<InputParser['feed']>[number]) => void
+    handleSettingsSave: () => Promise<void>
+  }
+  const snapshot = makeSampleSnapshot()
+  snapshot.repoPath = repoPath
+  snapshot.installedAgents = [{ id: 'pi', name: 'Pi', isDefault: false }]
+  internal.state.snapshot = snapshot
+  const parser = new InputParser()
+  const send = (text: string) => {
+    for (const event of parser.feed(text)) internal.handleEvent(event)
+  }
+  const settings = () => {
+    const modal = internal.state.modal
+    assert.equal(modal.type, 'settings')
+    return modal
+  }
+  const open = () => {
+    send('/agent')
+    send('\r')
+  }
+  const launch = () => settings().agentLaunch.pi
+  open()
+  assert.deepEqual(launch(), { model: 'openai/gpt-5' })
+  const output = renderTui(internal.state, 110, 30).diffOutput(null, null).output
+  assert.match(output, /M 编辑模型 · E 切换 Effort · Ctrl\+S 保存/)
+  assert.match(output, /pi  Effort: 默认  模型: openai\/gpt-5/)
+
+  for (const effort of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', undefined]) {
+    send('e')
+    assert.equal(launch().effort, effort)
+  }
+  send('M')
+  assert.equal(settings().modelInput?.text, 'openai/gpt-5')
+  assert.notEqual(renderTui(internal.state, 110, 30).cursor, null)
+  send('\x15')
+  send('\x1b[200~anthropic/claude-x\x1b[201~')
+  send('\x7f')
+  send('\r')
+  assert.deepEqual(launch(), { model: 'anthropic/claude-' })
+  assert.deepEqual(settings().agentLaunch.codex, { model: 'gpt-5' })
+
+  send('m')
+  send('\x15')
+  internal.handleEvent({ type: 'key', key: 'escape', raw: '\x1b' })
+  assert.equal(settings().modelInput, null)
+  assert.equal(launch().model, 'anthropic/claude-')
+  send('e')
+  send('m')
+  send('\x15')
+  send('\r')
+  assert.equal(launch(), undefined)
+
+  let saved: unknown
+  internal.handleSettingsSave = async () => {
+    saved = { ...settings().agentLaunch }
+  }
+  send('\x13')
+  assert.deepEqual(saved, { codex: { model: 'gpt-5' } })
+
+  internal.handleEvent({ type: 'key', key: 'escape', raw: '\x1b' })
+  writeConfig('openai/gpt-5-mini')
+  open()
+  assert.deepEqual(launch(), { model: 'openai/gpt-5-mini' })
+})
+
 test('loadBoardSnapshot surfaces handoff unexpected exit, handoff stall, and system-alert rendering', async () => {
   const repoPath = join(sandboxRoot, 'demo-fallback-repo')
   const nowMs = Date.parse('2026-11-26T17:30:00Z')
@@ -1312,6 +1390,9 @@ test('renderTui positions native cursor in reply modal and hides cursor in non-e
     type: 'settings',
     defaultAgent: 'codex',
     allowedAgents: ['codex', 'claude'],
+    agentIds: ['codex', 'claude'],
+    agentLaunch: {},
+    modelInput: null,
     cursor: 0,
     saving: false
   }

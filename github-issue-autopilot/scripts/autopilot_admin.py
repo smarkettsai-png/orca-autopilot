@@ -1123,6 +1123,7 @@ def install(
     allowed_agents: list[str],
     load: bool = True,
     *,
+    agent_launch: dict[str, dict[str, str]] | None = None,
     max_concurrent_workers: int = 3,
     max_attempts: int = 2,
     worker_timeout_seconds: int = 2700,
@@ -1162,6 +1163,11 @@ def install(
         require_ci=require_ci,
         worker_mode=worker_mode,
     )
+    if agent_launch is not None:
+        orca_platform.validate_agent_launch(agent_launch)
+        config["orca"]["agent_launch"] = agent_launch
+    elif "agent_launch" in previous_config.get("orca", {}):
+        config["orca"]["agent_launch"] = previous_config["orca"]["agent_launch"]
     if "pre_merge" in previous_config:
         config["pre_merge"] = previous_config["pre_merge"]
     config["policy"]["required_checks"] = previous_config.get("policy", {}).get(
@@ -1479,6 +1485,23 @@ def selector_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--repository-id")
 
 
+def parse_agent_launch(
+    models: list[str], efforts: list[str], clear: bool
+) -> dict[str, dict[str, str]] | None:
+    if not (models or efforts or clear):
+        return None
+    if clear and (models or efforts):
+        raise AdminError("--clear-agent-launch cannot be combined with model or effort")
+    launch: dict[str, dict[str, str]] = {}
+    for field, entries in (("model", models), ("effort", efforts)):
+        for entry in entries:
+            agent, separator, value = entry.partition("=")
+            if not separator or not agent.strip() or not value.strip():
+                raise AdminError(f"--agent-{field} requires AGENT=VALUE")
+            launch.setdefault(agent.strip(), {})[field] = value.strip()
+    return launch
+
+
 def parser() -> argparse.ArgumentParser:
     main = argparse.ArgumentParser(description=__doc__)
     commands = main.add_subparsers(dest="operation", required=True)
@@ -1494,6 +1517,13 @@ def parser() -> argparse.ArgumentParser:
         default=[],
         help="additional agent:<id> label override allowed for this repository",
     )
+    install_parser.add_argument(
+        "--agent-model", action="append", default=[], metavar="AGENT=MODEL"
+    )
+    install_parser.add_argument(
+        "--agent-effort", action="append", default=[], metavar="AGENT=LEVEL"
+    )
+    install_parser.add_argument("--clear-agent-launch", action="store_true")
     install_parser.add_argument(
         "--max-concurrent",
         type=int,
@@ -1599,6 +1629,9 @@ def main() -> int:
                 args.agent,
                 args.allow_agent,
                 not (args.disabled or args.no_load),
+                agent_launch=parse_agent_launch(
+                    args.agent_model, args.agent_effort, args.clear_agent_launch
+                ),
                 max_concurrent_workers=args.max_concurrent,
                 max_attempts=args.max_attempts,
                 worker_timeout_seconds=args.worker_timeout,

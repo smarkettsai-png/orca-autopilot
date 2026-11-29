@@ -38,6 +38,7 @@ import {
 import { parseRepositorySlug, type DirectIssueInput } from '../issue-input'
 import { openUrlCommand, resolvePythonCommand, SAFE_GIT_FLAGS, samePath, type HostPlatform } from '../platform'
 import type {
+  AgentLaunchConfig,
   BoardSnapshot,
   BranchSyncStatus,
   CreateIssueResult,
@@ -1580,6 +1581,7 @@ export async function saveAgentConfig(params: {
   repoPath: string
   defaultAgent: string
   allowedAgents: string[]
+  agentLaunch?: AgentLaunchConfig
   workerMode?: WorkerMode | null
   runner?: CommandRunner
 }): Promise<string> {
@@ -1602,6 +1604,7 @@ export async function saveAgentConfig(params: {
     repoPath: params.repoPath,
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
+    agentLaunch: params.agentLaunch,
     workerMode: params.workerMode,
     existing
   })

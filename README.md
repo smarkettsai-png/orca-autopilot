@@ -144,7 +144,7 @@ orca-autopilot update
 | `/bug` `/feature` `/polish` | 切换类型或直接附带描述提单 |
 | `/handoff` `/direct` `/local` | 切换「Skill 规范提单」「快速直提」与「本地直改（自动防分叉）」 |
 | `/lite` | 切换后台单会话轻量模式省 Token（`/lite on\|off`） |
-| `/agent` | 配置默认执行 Agent 与允许的 `agent:<id>` 覆盖列表 |
+| `/agent` | 設定預設執行 Agent 與允許的 `agent:<id>` 覆寫。選取 Agent 後按 `M` 編輯啟動模型，按 `E` 切換 Effort，按 `Ctrl+S` 儲存。Pi 模型格式為 `provider/id`。 |
 | `/autopilot` `/stop` | 开启或暂停当前仓库的自动处理循环 |
 | `/title` | 自定义当前终端标签名称（`/title 新名称`，留空恢复默认 `Autopilot`；启动时也支持 `--title`） |
 | `/issues` `/prs` `/refresh` `/quit` | 切换视图、手动刷新、退出控制台 |
@@ -385,7 +385,7 @@ Launch `orca-autopilot`, type your request in the bottom composer, and press `En
 | `/bug` `/feature` `/polish` | Switch kind or submit directly with description |
 | `/handoff` `/direct` `/local` | Switch structured Skill handoff, fast direct Issue, or local direct-on-branch dev |
 | `/lite` | Toggle single-session lite worker mode to save tokens (`/lite on\|off`) |
-| `/agent` | Configure default execution Agent and allowed `agent:<id>` overrides |
+| `/agent` | Configure the default execution agent and allowed `agent:<id>` overrides. Highlight an agent, press `M` to edit its launch model, `E` to cycle effort, and `Ctrl+S` to save. Pi models use `provider/id`. |
 | `/autopilot` `/stop` | Start or pause the repository's autopilot loop |
 | `/title` | Customize the terminal tab title (`/title New Name`, empty to restore `Autopilot`; also supports `--title` on launch) |
 | `/issues` `/prs` `/refresh` `/quit` | Switch views, refresh data, or exit the console |

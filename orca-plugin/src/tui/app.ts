@@ -4,6 +4,7 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
+import { findAutopilotConfigForRepo } from '../board-data'
 import type { IssueKind, NeedsYouItem, SubmitMode } from '../protocol'
 import {
   appendInlineAttachment,
@@ -48,6 +49,7 @@ import {
 import { ANSI, type CursorPosition, type ScreenBuffer } from './screen'
 
 const POLL_INTERVAL_MS = 12_000
+const AGENT_EFFORTS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
@@ -383,30 +385,25 @@ export class IssueBoardTui {
 
   private openSettingsModal() {
     const snap = this.state.snapshot
-    const def = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowed =
-      snap && snap.allowedAgents.length > 0 ? Array.from(new Set([def, ...snap.allowedAgents])) : [def]
+    const config = findAutopilotConfigForRepo(snap?.repoPath || this.targetPath, snap?.repository ?? null)
+    const def = config?.defaultAgent || snap?.defaultAgent || snap?.preferredAgent || 'codex'
+    const allowed = Array.from(new Set([def, ...(config?.allowedAgents ?? snap?.allowedAgents ?? [])]))
+    const agentLaunch = config?.agentLaunch ?? {}
     this.state.modal = {
       type: 'settings',
       defaultAgent: def,
       allowedAgents: allowed,
+      agentIds: Array.from(new Set([
+        ...(snap?.installedAgents ?? []).map((agent) => agent.id),
+        ...allowed,
+        ...Object.keys(agentLaunch)
+      ])),
+      agentLaunch: Object.assign(Object.create(null), agentLaunch),
+      modelInput: null,
       cursor: 0,
       saving: false
     }
     this.render()
-  }
-
-  private getSettingsAgentIds(): string[] {
-    const modal = this.state.modal
-    if (modal.type !== 'settings') return []
-    const installed = this.state.snapshot?.installedAgents ?? []
-    return Array.from(
-      new Set([
-        ...installed.map((a) => a.id),
-        ...(modal.defaultAgent ? [modal.defaultAgent] : []),
-        ...modal.allowedAgents
-      ])
-    )
   }
 
   private executeSlashCommand(id: SlashCommandId, arg: string) {
@@ -675,19 +672,15 @@ export class IssueBoardTui {
         void this.handleReplySubmit()
         return
       case 'settings-click-agent': {
-        if (this.state.modal.type !== 'settings') return
+        const modal = this.state.modal
+        if (modal.type !== 'settings' || modal.saving || modal.modelInput) return
         const idx = Number(payload)
-        const ids = this.getSettingsAgentIds()
-        const id = ids[idx]
+        const id = modal.agentIds[idx]
         if (!id) return
-        if (this.state.modal.cursor === idx && this.state.modal.defaultAgent === id) {
-          return
-        }
-        this.state.modal.cursor = idx
-        this.state.modal.defaultAgent = id
-        if (!this.state.modal.allowedAgents.includes(id)) {
-          this.state.modal.allowedAgents.push(id)
-        }
+        if (modal.cursor === idx && modal.defaultAgent === id) return
+        modal.cursor = idx
+        modal.defaultAgent = id
+        if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
         this.render()
         return
       }
@@ -899,6 +892,26 @@ export class IssueBoardTui {
     const modal = this.state.modal
     if (modal.type === 'none') return
 
+    if (modal.type === 'settings' && modal.modelInput) {
+      const input = modal.modelInput
+      if (ev.type === 'text' || ev.type === 'paste') {
+        input.text += Array.from(ev.text).filter((ch) => ch >= ' ' && ch.charCodeAt(0) !== 127).join('')
+      } else if (ev.type === 'key' && ev.key === 'backspace') {
+        input.text = Array.from(input.text).slice(0, -1).join('')
+      } else if (ev.type === 'key' && ev.ctrl && ev.key === 'u') {
+        input.text = ''
+      } else if (ev.type === 'key' && ev.key === 'enter') {
+        const model = input.text.trim()
+        if (model) modal.agentLaunch[input.agent] = { ...modal.agentLaunch[input.agent], model }
+        else delete modal.agentLaunch[input.agent]
+        modal.modelInput = null
+      } else if (ev.type === 'key' && ev.key === 'escape') {
+        modal.modelInput = null
+      }
+      this.render()
+      return
+    }
+
     if (ev.type === 'key' && ev.key === 'escape') {
       this.state.modal = { type: 'none' }
       this.render()
@@ -906,16 +919,16 @@ export class IssueBoardTui {
     }
 
     if (modal.type === 'settings') {
-      const ids = this.getSettingsAgentIds()
+      if (modal.saving) return
+      const id = modal.agentIds[modal.cursor]
       if (ev.type === 'key') {
         if (ev.key === 'up') {
           modal.cursor = Math.max(0, modal.cursor - 1)
           this.render()
         } else if (ev.key === 'down') {
-          modal.cursor = Math.min(Math.max(0, ids.length - 1), modal.cursor + 1)
+          modal.cursor = Math.min(Math.max(0, modal.agentIds.length - 1), modal.cursor + 1)
           this.render()
         } else if (ev.key === 'enter') {
-          const id = ids[modal.cursor]
           if (id) {
             modal.defaultAgent = id
             if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
@@ -924,16 +937,27 @@ export class IssueBoardTui {
         } else if (ev.ctrl && ev.key === 's') {
           void this.handleSettingsSave()
         }
-      } else if (ev.type === 'text' && ev.text === ' ') {
-        const id = ids[modal.cursor]
-        if (id && id !== modal.defaultAgent) {
+      } else if (ev.type === 'text' && id) {
+        const key = ev.text.toLowerCase()
+        const launch = modal.agentLaunch[id]
+        if (key === 'm') {
+          modal.modelInput = { agent: id, text: launch?.model ?? '' }
+        } else if (key === 'e') {
+          if (!launch?.model) {
+            this.showError('请先设置模型，再选择 Effort')
+            return
+          }
+          const index = AGENT_EFFORTS.indexOf(launch.effort ?? '')
+          const effort = AGENT_EFFORTS[(index + 1) % AGENT_EFFORTS.length]
+          modal.agentLaunch[id] = effort ? { model: launch.model, effort } : { model: launch.model }
+        } else if (key === ' ' && id !== modal.defaultAgent) {
           if (modal.allowedAgents.includes(id)) {
             modal.allowedAgents = modal.allowedAgents.filter((a) => a !== id)
           } else {
             modal.allowedAgents.push(id)
           }
-          this.render()
         }
+        this.render()
       }
       return
     }
@@ -1189,8 +1213,8 @@ export class IssueBoardTui {
   }
 
   private async handleSettingsSave() {
-    if (this.state.modal.type !== 'settings' || this.state.modal.saving) return
     const modal = this.state.modal
+    if (modal.type !== 'settings' || modal.saving || modal.modelInput) return
     const repoPath = this.state.snapshot?.repoPath || this.targetPath
     modal.saving = true
     this.render()
@@ -1198,7 +1222,8 @@ export class IssueBoardTui {
       await saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
-        allowedAgents: modal.allowedAgents
+        allowedAgents: modal.allowedAgents,
+        agentLaunch: modal.agentLaunch
       })
       this.state.modal = { type: 'none' }
       this.render()

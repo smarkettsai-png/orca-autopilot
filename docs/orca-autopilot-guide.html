@@ -275,7 +275,7 @@ python3 scripts/orca-autopilot --install</code></pre>
 			<p class="expect">清單裡要有 <code>pi</code> 這一行。</p>
 		</li>
 		<li>
-			<p>把 Pi 設為這個 repo 的預設 Agent。在控制台執行 <code>/agent</code>，選 <code>pi</code>，並把 <code>pi</code> 加進允許清單。用命令列安裝時，改成加 <code>--agent pi --allow-agent pi</code>。要允許多個 Agent，就重複 <code>--allow-agent</code>。</p>
+			<p>把 Pi 設為這個 repo 的預設 Agent。在控制台執行 <code>/agent</code>，選 <code>pi</code>，並把 <code>pi</code> 加進允許清單。按 <kbd>M</kbd> 可編輯 <code>provider/id</code> 格式的啟動模型，按 <kbd>E</kbd> 切換 Effort，再按 <kbd>Ctrl+S</kbd> 儲存。用命令列安裝時，改成加 <code>--agent pi --allow-agent pi</code>。要允許多個 Agent，就重複 <code>--allow-agent</code>。</p>
 		</li>
 		<li>
 			<p>只想讓某一張 Issue 交給 Pi，就為它加上 <code>agent:pi</code> 標籤。</p>
@@ -337,7 +337,7 @@ $github-issue-workflow-update 更新 issue-workflow</code></pre>
 			<tr><td><code>/bug</code> <code>/feature</code> <code>/polish</code></td><td>切換類型；後面接描述時直接送出</td></tr>
 			<tr><td><code>/handoff</code> <code>/direct</code> <code>/local</code></td><td>Skill 規範提單、直接建單、本地直改</td></tr>
 			<tr><td><code>/lite</code></td><td>切換背景單一工作階段模式（<code>/lite on</code>、<code>/lite off</code>）</td></tr>
-			<tr><td><code>/agent</code></td><td>設定預設 Agent 與允許的 <code>agent:&lt;id&gt;</code> 清單</td></tr>
+			<tr><td><code>/agent</code></td><td>設定預設 Agent、允許的 <code>agent:&lt;id&gt;</code> 清單，以及各 Agent 的啟動模型與 Effort</td></tr>
 			<tr><td><code>/autopilot</code> <code>/stop</code></td><td>開啟或暫停目前 repo 的自動循環</td></tr>
 			<tr><td><code>/title</code></td><td>設定終端分頁名稱；留空恢復 <code>Autopilot</code>。啟動參數 <code>--title</code> 效果相同</td></tr>
 			<tr><td><code>/issues</code> <code>/prs</code> <code>/refresh</code> <code>/quit</code></td><td>切換視圖、重新整理、離開</td></tr>

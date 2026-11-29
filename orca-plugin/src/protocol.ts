@@ -118,6 +118,8 @@ export type InstalledAgent = {
   isDefault: boolean
 }
 
+export type AgentLaunchConfig = Record<string, { model: string; effort?: string }>
+
 export type BoardSnapshot = {
   projectName: string
   repository: string | null
