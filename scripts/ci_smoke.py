@@ -52,14 +52,35 @@ def main() -> int:
         dist, src = temp / "dist", temp / "src"
         installed, bin_dir, skills = temp / "installed", temp / "bin", temp / "skills"
         commit = os.environ.get("GITHUB_SHA", "0" * 40)
-        run([sys.executable, str(ROOT / "scripts" / "build_release.py"),
-             "--tag", TAG, "--commit", commit, "--output", str(dist)])
+        run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_release.py"),
+                "--tag",
+                TAG,
+                "--commit",
+                commit,
+                "--output",
+                str(dist),
+            ]
+        )
         bundle = f"github-issue-workflow-full-{TAG}"
         extract(dist / f"{bundle}.tar.gz", src)
-        run([sys.executable, str(src / bundle / "scripts" / "orca-autopilot"),
-             "--install", "--no-plugin", "--no-refresh-runtimes",
-             "--install-dir", str(installed), "--bin-dir", str(bin_dir),
-             "--skills-dir", str(skills)])
+        run(
+            [
+                sys.executable,
+                str(src / bundle / "scripts" / "orca-autopilot"),
+                "--install",
+                "--no-plugin",
+                "--no-refresh-runtimes",
+                "--install-dir",
+                str(installed),
+                "--bin-dir",
+                str(bin_dir),
+                "--skills-dir",
+                str(skills),
+            ]
+        )
         shutil.rmtree(src)
         for name in ("orca-autopilot", "orca-board"):
             run([*shim(bin_dir, name), "--help"])
