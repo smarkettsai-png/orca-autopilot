@@ -9,6 +9,7 @@
     "github-issue-workflow-update/scripts/update_workflow.py",
     "scripts/build_release.py",
     "scripts/check.py",
+    "scripts/ci_smoke.py",
     "scripts/orca-autopilot",
     "tests/echo_argv.py",
     "tests/fake_gh.py",
@@ -20,6 +21,9 @@
     "tests/test_orca_platform.py",
     "tests/test_portability_scan.py",
     "tests/test_run_state.py",
+    "tests/test_update_integration.py",
+    "tests/test_watcher_relay.py",
+    "tests/test_watcher_security.py",
     "tests/test_workflow_update.py"
   ],
   "extraPaths": [
