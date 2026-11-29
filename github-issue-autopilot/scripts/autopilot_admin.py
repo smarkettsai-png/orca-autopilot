@@ -371,6 +371,12 @@ def build_config(
     }
 
 
+def persisted_orca_cli(configured: str | None) -> str:
+    cli = orca_platform.resolve_orca_cli(configured)
+    # Orca's automation precheck runs without the Orca CLI on PATH.
+    return shutil.which(cli) or cli
+
+
 def orca_json(orca: str | None, *args: str) -> dict[str, Any]:
     cli = orca_platform.resolve_orca_cli(orca)
     style = "windows" if orca_platform.IS_WINDOWS else "posix"
@@ -1154,7 +1160,7 @@ def install(
     paths = build_paths(metadata["id"])
     config_path = Path(paths["config"])
     previous_config = read_config(config_path) if config_path.exists() else {}
-    orca = orca_platform.resolve_orca_cli(configured_orca(previous_config))
+    orca = persisted_orca_cli(configured_orca(previous_config))
     config = build_config(
         repo,
         metadata,

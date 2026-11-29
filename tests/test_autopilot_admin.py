@@ -364,6 +364,14 @@ class AutopilotAdminTests(unittest.TestCase):
             str(first["config"]).startswith(str((self.root / "state").resolve()))
         )
 
+    def test_install_persists_absolute_orca_cli(self) -> None:
+        # Orca runs the precheck with its own PATH, which lacks the Orca CLI.
+        cli = str(self.root / "bin" / "orca.exe")
+        with mock.patch.object(ADMIN.shutil, "which", return_value=cli):
+            self.assertEqual(cli, ADMIN.persisted_orca_cli(None))
+        with mock.patch.object(ADMIN.shutil, "which", return_value=None):
+            self.assertEqual("orca-x", ADMIN.persisted_orca_cli("orca-x"))
+
     def test_config_uses_orca_and_user_selected_default_agent(self) -> None:
         paths = {
             "database": self.root / "state.sqlite3",
