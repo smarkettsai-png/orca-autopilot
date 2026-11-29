@@ -524,11 +524,11 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
     if isinstance(workspace, dict):
         workspace = first_value(workspace, "selector", "id", "path")
         if isinstance(workspace, str) and Path(workspace).is_absolute():
-            workspace = f"path:{workspace}"
+            workspace = f"path:{Path(workspace)}"  # D:/x from Orca == D:\x
     if workspace is None:
         run_context = automation.get("runContext")
         if isinstance(run_context, dict) and isinstance(run_context.get("path"), str):
-            workspace = f"path:{run_context['path']}"
+            workspace = f"path:{Path(run_context['path'])}"
     session_mode = first_value(automation, "session_mode", "sessionMode")
     if session_mode is None:
         reused = first_value(automation, "reuseSession", "reuse_session")

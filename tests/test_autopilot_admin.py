@@ -932,6 +932,16 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertEqual(f"path:{self.repo}", normalized["workspace"])
         self.assertEqual("fresh", normalized["session_mode"])
 
+    def test_normalizes_forward_slash_workspace_path(self) -> None:
+        # Orca on Windows reports D:/repo while the config stores D:\repo.
+        for automation in (
+            {"runContext": {"path": self.repo.as_posix()}},
+            {"workspace": {"path": self.repo.as_posix()}},
+        ):
+            response = {"result": {"automation": automation}}
+            normalized = ADMIN.normalized_automation(response)
+            self.assertEqual(f"path:{self.repo}", normalized["workspace"])
+
     def test_github_command_retries_transient_eof(self) -> None:
         failed = subprocess.CompletedProcess(
             ["gh", "api", "user"], 1, "", "request: EOF"
