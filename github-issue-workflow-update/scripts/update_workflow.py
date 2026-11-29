@@ -693,5 +693,13 @@ def main() -> int:
     return 0
 
 
+def _utf8_output() -> None:
+    # Piped output on Windows uses a legacy code page that cannot encode the UI text.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
+    _utf8_output()
     raise SystemExit(main())
