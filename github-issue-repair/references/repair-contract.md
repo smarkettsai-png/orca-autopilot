@@ -30,6 +30,13 @@ Requirements:
 - `relationships` entries use `blocked-by`, `duplicate-of`, `same-root-cause`, or `conflicts-with` and identify the related package or Issue.
 - Predicted paths are advisory. Acceptance criteria and verification entries must be observable and non-empty.
 
+## 核准與提交回執
+
+- 範圍核准記錄 `plan_sha256`，涵蓋 run 的 `PREPARE` 和套件的 `APPROVED`。套件狀態更新不影響計畫雜湊。從 `NEEDS_REPLAN` 登錄計畫會清除舊核准，並將 run 移至 `TRIAGE`。在 `AWAIT_SCOPE_APPROVAL` 執行 `run_state.py approve --run-id <id> --kind scope --actor <actor>`。
+- 發布核准記錄 `plan_sha256` 和核准時的 `head_sha`。run 和套件的發布關卡會從該 worktree 重新讀取 Git HEAD。計畫或 HEAD 變更時，就算沒有新回執，舊核准也會失效。缺少綁定欄位的舊核准同樣失效。
+- 發布核准失效時，run 與待發布套件回到 `AWAIT_PUBLICATION_APPROVAL`。重新審查後，在原 worktree 執行 `run_state.py approve --run-id <id> --kind publication --actor <actor>`，再重試 `PUBLISH_APPROVED` 和 `PUSH_AND_DRAFT_PR`。
+- 每次提交後以 `git rev-parse HEAD` 取得完整 SHA，並以同一 SHA 作為 `receipt --kind commit` 的 `--key` 和 `--value`。重錄同一 SHA 不會新增回執或事件。完整模式在建立 PR 前以集合比對 HEAD 與提交回執。Lite 模式沒有經審查的提交回執，仍須比對 worktree HEAD，且合併時固定使用已驗證的 SHA。
+
 ## Evidence package
 
 Produce one evidence package per implemented work package:
