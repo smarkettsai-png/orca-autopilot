@@ -110,6 +110,7 @@ th { background: var(--code-bg); }
 		<button type="button" role="tab" id="tab-daily" aria-selected="false">日常操作</button>
 		<button type="button" role="tab" id="tab-loop" aria-selected="false">Autopilot 循環</button>
 		<button type="button" role="tab" id="tab-pi" aria-selected="false">使用 Pi</button>
+		<button type="button" role="tab" id="tab-skills" aria-selected="false">Skill 用法</button>
 		<button type="button" role="tab" id="tab-update" aria-selected="false">更新與移除</button>
 		<button type="button" role="tab" id="tab-ref" aria-selected="false">指令參考</button>
 	</div>
@@ -275,7 +276,7 @@ python3 scripts/orca-autopilot --install</code></pre>
 			<p class="expect">清單裡要有 <code>pi</code> 這一行。</p>
 		</li>
 		<li>
-			<p>把 Pi 設為這個 repo 的預設 Agent。在控制台執行 <code>/agent</code>，選 <code>pi</code>，並把 <code>pi</code> 加進允許清單。按 <kbd>M</kbd> 可編輯 <code>provider/id</code> 格式的啟動模型，按 <kbd>E</kbd> 切換 Effort，再按 <kbd>Ctrl+S</kbd> 儲存。用命令列安裝時，改成加 <code>--agent pi --allow-agent pi</code>。要允許多個 Agent，就重複 <code>--allow-agent</code>。</p>
+			<p>把 Pi 設為這個 repo 的預設 Agent。在控制台執行 <code>/agent</code>，選 <code>pi</code>，並把 <code>pi</code> 加進允許清單。按 <kbd>M</kbd> 從 Pi 設定選擇 <code>provider/id</code> 模型。找不到有效的 Pi 設定或選取其他 Agent 時可直接輸入。按 <kbd>E</kbd> 切換 Effort，再按 <kbd>Ctrl+S</kbd> 儲存。用命令列安裝時，改成加 <code>--agent pi --allow-agent pi</code>。要允許多個 Agent，就重複 <code>--allow-agent</code>。</p>
 		</li>
 		<li>
 			<p>只想讓某一張 Issue 交給 Pi，就為它加上 <code>agent:pi</code> 標籤。</p>
@@ -287,6 +288,27 @@ python3 scripts/orca-autopilot --install</code></pre>
 		</li>
 	</ol>
 	<p>要確認整條流程能走通，先開一張小 Issue，加上 <code>agent-ready</code> 與 <code>agent:pi</code>，看它能不能走到 PR。</p>
+</div></section>
+
+<!-- 5b. How-to: skills -->
+<section role="tabpanel" aria-labelledby="tab-skills" hidden="until-found"><div class="panel-body">
+	<h2>在 Agent 對話裡直接使用 4 個 Skill</h2>
+	<p>安裝程式把 4 個 Skill 放進 <code>~/.agents/skills</code>。在 Pi、Claude 或 Codex 的對話框輸入 <code>$skill名稱</code> 加上要給它的內容；也可以輸入 <code>/githu</code> 叫出選單再選。控制台的提單框在背後也是呼叫 <code>github-issue-handoff</code>。</p>
+	<h3>github-issue-handoff：把需求寫成 Issue</h3>
+	<p>給它 repo 網址和一句任務描述。它會查重、套用範本，寫成另一個 Agent 拿到就能直接動手的中文 Issue，再開到 GitHub。</p>
+	<pre><code>$github-issue-handoff https://github.com/owner/repo 調查登入逾時</code></pre>
+	<p class="expect">明確呼叫它，就等於同意開一張 Issue。需求要拆成好幾張時，它會先問你。只想看草稿就說「先給草稿」，它不會送出。</p>
+	<h3>github-issue-repair：修一張 Issue</h3>
+	<p>給 Issue 網址時，它在獨立的 worktree 修改並驗證。給 repo 網址時，只做唯讀分類，不改任何東西。</p>
+	<pre><code>$github-issue-repair https://github.com/owner/repo/issues/123</code></pre>
+	<p class="expect">有兩次確認：開始修改前確認範圍，push 並開 draft PR 前再確認一次。</p>
+	<h3>github-issue-autopilot：設定與管理自動循環</h3>
+	<p>用對話設定或查詢背景循環：指定 repo、Agent、標籤與發布政策，之後可以查狀態，或對某一次嘗試做接受、丟棄、重試。</p>
+	<pre><code>$github-issue-autopilot 幫這個 repo 設定 Issue autopilot，用 pi，發布政策停在 PR</code></pre>
+	<p class="expect">說「接受」會在本機合併那次修改並關閉 Issue。設定時明確寫出發布政策，就不會意外自動合併。</p>
+	<h3>github-issue-workflow-update：更新這 4 個 Skill</h3>
+	<p>檢查或安裝最新穩定版，並更新 Autopilot 的執行環境。用法見「更新與移除」。</p>
+	<p class="expect">更新會覆蓋你在本機對這 4 個 Skill 做的修改。要保留的話，先把 <code>~/.agents/skills/github-issue-*</code> 複製到別處。</p>
 </div></section>
 
 <!-- 6. How-to: update and remove -->
