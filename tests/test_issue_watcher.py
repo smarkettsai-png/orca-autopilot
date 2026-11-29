@@ -254,7 +254,9 @@ class IssueWatcherTests(unittest.TestCase):
                     "base_sha": base,
                     "source_url": self.issue()["url"],
                     "state": "AWAIT_PUBLICATION_APPROVAL",
-                    "receipts": {"commit": {"kind": "commit", "value": head}},
+                    "receipts": {
+                        f"commit:{head}": {"kind": "commit", "key": head, "value": head}
+                    },
                 }
             ),
             encoding="utf-8",
@@ -284,7 +286,7 @@ class IssueWatcherTests(unittest.TestCase):
                     "repository": "owner/repo",
                     "repo_path": self.repo,
                     "author": "@me",
-                    "labels": [],
+                    "labels": ["agent-ready"],
                 }
             ],
             "orca": {
@@ -553,7 +555,7 @@ class IssueWatcherTests(unittest.TestCase):
             **self.issue(),
             "createdAt": "2026-08-27T01:00:01Z",
             "author": {"login": "owner"},
-            "labels": [],
+            "labels": [{"name": "agent-ready"}],
         }
         metadata = {
             "id": "R_1",
@@ -1347,6 +1349,7 @@ class IssueWatcherTests(unittest.TestCase):
                             "repository": "owner/repo",
                             "repo_path": str(self.repo),
                             "author": "@me",
+                            "labels": ["agent-ready"],
                         }
                     ],
                     "orca": {
@@ -2066,6 +2069,7 @@ class IssueWatcherTests(unittest.TestCase):
         config["policy"]["publication"] = "auto-merge"
         config["policy"]["merge_method"] = "squash"
         config["policy"]["require_ci"] = True
+        config["policy"]["required_checks"] = ["test"]
         ledger = self.ledger()
 
         issue1 = self.issue("I_1", 1)
@@ -2159,39 +2163,30 @@ class IssueWatcherTests(unittest.TestCase):
         self.assertEqual([], ledger.claim_many(3))
 
         # CI pending -> stays pr-open.
-        with mock.patch.object(
-            WATCHER,
-            "github_pr_view",
-            return_value={
-                "number": 42,
-                "url": "https://github.com/owner/repo/pull/42",
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "statusCheckRollup": [
-                    {"name": "test", "status": "IN_PROGRESS", "conclusion": ""}
-                ],
-            },
+        open_pr = {
+            "number": 42,
+            "url": "https://github.com/owner/repo/pull/42",
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": head,
+        }
+        with (
+            mock.patch.object(WATCHER, "github_pr_view", return_value=open_pr),
+            mock.patch.object(
+                WATCHER, "evaluate_pr_checks", return_value=("pending", "waiting")
+            ) as checks,
         ):
-            self.assertEqual([], WATCHER.reconcile_pull_requests(config, ledger))
+            pending = WATCHER.reconcile_pull_requests(config, ledger)
+        self.assertEqual("waiting", pending[0]["reason"])
+        checks.assert_called_once_with("owner/repo", head, ["test"])
         self.assertEqual("pr-open", ledger.snapshot()["issues"][0]["status"])
 
         # CI green -> auto-merges PR, closes Issue, cleans worktree, and unblocks #2.
         with (
+            mock.patch.object(WATCHER, "github_pr_view", return_value=open_pr),
             mock.patch.object(
-                WATCHER,
-                "github_pr_view",
-                return_value={
-                    "number": 42,
-                    "url": "https://github.com/owner/repo/pull/42",
-                    "state": "OPEN",
-                    "mergeable": "MERGEABLE",
-                    "mergeStateStatus": "CLEAN",
-                    "statusCheckRollup": [
-                        {"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}
-                    ],
-                    "headRefOid": "a" * 40,
-                },
+                WATCHER, "evaluate_pr_checks", return_value=("passed", "all passed")
             ),
             mock.patch.object(WATCHER, "merge_github_pr") as merge_pr,
             mock.patch.object(WATCHER, "close_github_issue") as close_issue,
@@ -2205,7 +2200,7 @@ class IssueWatcherTests(unittest.TestCase):
             merged = WATCHER.reconcile_pull_requests(config, ledger)
         self.assertEqual("merged", merged[0]["status"])
         merge_pr.assert_called_once_with(
-            "https://github.com/owner/repo/pull/42", "squash", "a" * 40
+            "https://github.com/owner/repo/pull/42", "squash", head
         )
         close_issue.assert_called_once_with(issue1["url"])
         cleanup.assert_called_once()
@@ -2227,13 +2222,7 @@ class IssueWatcherTests(unittest.TestCase):
                     "state": "OPEN",
                     "mergeable": "MERGEABLE",
                     "mergeStateStatus": "CLEAN",
-                    "statusCheckRollup": [
-                        {
-                            "name": "pytest",
-                            "status": "COMPLETED",
-                            "conclusion": "FAILURE",
-                        }
-                    ],
+                    "headRefOid": "a" * 40,
                 },
                 "CI checks failed: pytest",
             ),
@@ -2245,7 +2234,7 @@ class IssueWatcherTests(unittest.TestCase):
                     "state": "OPEN",
                     "mergeable": "CONFLICTING",
                     "mergeStateStatus": "DIRTY",
-                    "statusCheckRollup": [],
+                    "headRefOid": "a" * 40,
                 },
                 "merge conflicts",
             ),
@@ -2263,10 +2252,18 @@ class IssueWatcherTests(unittest.TestCase):
                     "pr-open",
                     pr_number=pr_payload["number"],
                     pr_url=pr_payload["url"],
+                    head_sha=pr_payload["headRefOid"],
                     summary="PR opened",
                 )
-                with mock.patch.object(
-                    WATCHER, "github_pr_view", return_value=pr_payload
+                with (
+                    mock.patch.object(
+                        WATCHER, "github_pr_view", return_value=pr_payload
+                    ),
+                    mock.patch.object(
+                        WATCHER,
+                        "evaluate_pr_checks",
+                        return_value=("failed", "CI checks failed: pytest"),
+                    ),
                 ):
                     updated = WATCHER.reconcile_pull_requests(config, ledger)
                 self.assertEqual(1, len(updated))
@@ -2300,7 +2297,7 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=14,
             pr_url="https://github.com/owner/repo/pull/14",
-            head_sha="1111111",
+            head_sha="1" * 40,
             summary="PR opened",
         )
 
@@ -2311,7 +2308,7 @@ class IssueWatcherTests(unittest.TestCase):
             "mergeable": "CONFLICTING",
             "mergeStateStatus": "DIRTY",
             "statusCheckRollup": [],
-            "headRefOid": "1111111",
+            "headRefOid": "1" * 40,
             "baseRefName": "main",
             "headRefName": "Niall-Young/issue-12-attempt-1",
         }
@@ -2370,8 +2367,8 @@ class IssueWatcherTests(unittest.TestCase):
             "run_id": next_run["run_id"],
             "worktree_path": wt2,
             "branch": "Niall-Young/issue-12-attempt-2",
-            "base_sha": "1111111",
-            "head_sha": "2222222",
+            "base_sha": "1" * 40,
+            "head_sha": "2" * 40,
         }
 
         def fake_orca(_cfg, *args):
@@ -2437,7 +2434,7 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=20,
             pr_url="https://github.com/owner/repo/pull/20",
-            head_sha="aaaaaaa",
+            head_sha="a" * 40,
             summary="PR opened",
         )
         conflict_pr = {
@@ -2447,7 +2444,7 @@ class IssueWatcherTests(unittest.TestCase):
             "mergeable": "CONFLICTING",
             "mergeStateStatus": "DIRTY",
             "statusCheckRollup": [],
-            "headRefOid": "aaaaaaa",
+            "headRefOid": "a" * 40,
             "baseRefName": "main",
             "headRefName": "Niall-Young/issue-15-attempt-1",
         }
@@ -2460,7 +2457,7 @@ class IssueWatcherTests(unittest.TestCase):
                 return_value=subprocess.CompletedProcess([], 0, "", ""),
             ),
             mock.patch.object(
-                WATCHER, "try_clean_merge_pr_conflict", return_value="bbbbbbb"
+                WATCHER, "try_clean_merge_pr_conflict", return_value="b" * 40
             ),
         ):
             updated = WATCHER.reconcile_pull_requests(config, ledger)
@@ -2469,6 +2466,7 @@ class IssueWatcherTests(unittest.TestCase):
 
         # Real conflict exhausts budget of 1 -> first requeues, second stops at
         # needs-human.
+        conflict_pr["headRefOid"] = "b" * 40
         with (
             mock.patch.object(WATCHER, "github_pr_view", return_value=conflict_pr),
             mock.patch.object(
@@ -2494,9 +2492,10 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=20,
             pr_url="https://github.com/owner/repo/pull/20",
-            head_sha="ccccccc",
+            head_sha="c" * 40,
             summary="PR updated",
         )
+        conflict_pr["headRefOid"] = "c" * 40
         with (
             mock.patch.object(WATCHER, "github_pr_view", return_value=conflict_pr),
             mock.patch.object(
@@ -2512,49 +2511,48 @@ class IssueWatcherTests(unittest.TestCase):
     ) -> None:
         config = self.config()
         repo = config["repositories"][0]
-        attempt = {"worktree_path": str(self.root / "wt")}
+        head, previous_head = "b" * 40, "a" * 40
+        attempt = {"worktree_path": str(self.root / "wt"), "head_sha": head}
         ctx = {
             "pr_number": 14,
             "pr_url": "https://github.com/owner/repo/pull/14",
             "head_branch": "Niall-Young/issue-12-attempt-2",
             "base_branch": "main",
-            "head_sha": "oldsha",
+            "head_sha": previous_head,
         }
-        # Rejects when origin/main is not an ancestor of HEAD.
-        with (
-            mock.patch.object(
-                WATCHER,
-                "command",
-                side_effect=[
-                    subprocess.CompletedProcess([], 0, "", ""),
-                    subprocess.CompletedProcess([], 1, "", ""),
-                ],
-            ),
-            self.assertRaisesRegex(WATCHER.WatcherError, "origin/main"),
-        ):
-            WATCHER.publish_conflict_resolution_pr(config, repo, attempt, ctx)
-
-        # Falls back to --force-with-lease when fast-forward push fails (rebased
-        # branch).
         calls: list[list[str]] = []
+        based_on_latest = False
 
         def fake_cmd(argv, cwd=None, *, timeout):
             calls.append(argv)
-            if len(calls) in (1, 2):
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            if len(calls) == 3:
-                return subprocess.CompletedProcess(argv, 1, "", "non-fast-forward")
+            if "get-url" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, "https://github.com/owner/repo.git\n", ""
+                )
+            if "merge-base" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0 if based_on_latest else 1, "", ""
+                )
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(WATCHER, "command", side_effect=fake_cmd):
+        with (
+            mock.patch.object(WATCHER, "repository_metadata"),
+            mock.patch.object(WATCHER, "verify_publication_issue"),
+            mock.patch.object(WATCHER, "command", side_effect=fake_cmd),
+        ):
+            with self.assertRaisesRegex(WATCHER.WatcherError, "origin/main"):
+                WATCHER.publish_conflict_resolution_pr(config, repo, attempt, ctx)
+            self.assertFalse(any("push" in argv for argv in calls))
+            based_on_latest = True
             info = WATCHER.publish_conflict_resolution_pr(config, repo, attempt, ctx)
         self.assertEqual(
             {"pr_number": 14, "pr_url": "https://github.com/owner/repo/pull/14"}, info
         )
-        self.assertIn(
-            "--force-with-lease=refs/heads/Niall-Young/issue-12-attempt-2:oldsha",
-            calls[3],
-        )
+        ref = "refs/heads/Niall-Young/issue-12-attempt-2"
+        pushes = [argv for argv in calls if "push" in argv]
+        self.assertEqual(1, len(pushes))
+        self.assertIn(f"--force-with-lease={ref}:{previous_head}", pushes[0])
+        self.assertIn(f"{head}:{ref}", pushes[0])
 
     def test_reconcile_preserves_autopilot_result_when_worker_exits_failed(
         self,
@@ -3158,6 +3156,7 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=70,
             pr_url="https://github.com/owner/repo/pull/70",
+            head_sha=remote_head,
             summary="PR opened",
         )
         with (
@@ -3170,6 +3169,7 @@ class IssueWatcherTests(unittest.TestCase):
                     "state": "MERGED",
                     "baseRefName": "main",
                     "headRefName": "repair/issue-7",
+                    "headRefOid": remote_head,
                 },
             ),
             mock.patch.object(WATCHER, "close_github_issue"),
@@ -3215,6 +3215,7 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=71,
             pr_url="https://github.com/owner/repo/pull/71",
+            head_sha="c" * 40,
             summary="PR opened",
         )
         with (
@@ -3227,6 +3228,7 @@ class IssueWatcherTests(unittest.TestCase):
                     "state": "MERGED",
                     "baseRefName": "main",
                     "headRefName": "repair/issue-8",
+                    "headRefOid": "c" * 40,
                 },
             ),
             mock.patch.object(WATCHER, "close_github_issue"),
@@ -3355,6 +3357,7 @@ class IssueWatcherTests(unittest.TestCase):
             "pr-open",
             pr_number=90,
             pr_url="https://github.com/owner/repo/pull/90",
+            head_sha="b" * 40,
             summary="PR opened",
         )
         open_pr = {
