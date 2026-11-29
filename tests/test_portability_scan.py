@@ -225,7 +225,10 @@ class PortabilityScan(unittest.TestCase):
                     if in_top_permissions:
                         self.assertNotRegex(line, r"^\s+contents:\s*write\b")
                     if match := uses.match(line):
-                        self.assertRegex(match[1].strip("'\""), r"@[0-9a-f]{40}$")
+                        target = match[1].strip("'\"")
+                        # Local reusable workflows run from the same commit.
+                        if not target.startswith("./"):
+                            self.assertRegex(target, r"@[0-9a-f]{40}$")
                     if path.name == "release.yml":
                         code = line.split("#", 1)[0]
                         self.assertNotRegex(code, r"\bworkflow_dispatch\b")
