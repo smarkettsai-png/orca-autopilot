@@ -513,7 +513,7 @@ class OrcaAutopilotCliTests(unittest.TestCase):
             code=403,
             msg="rate limit exceeded",
             hdrs=Message(),
-            fp=None,
+            fp=io.BytesIO(b""),  # Python 3.9: fp=None leaves err.url unset
         )
         env = {
             k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")
