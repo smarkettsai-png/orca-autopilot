@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -16,14 +17,25 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT
 TUI_ENTRY = REPO_ROOT / "orca-plugin" / "src" / "tui" / "app.ts"
 DEFAULT_INSTALL_DIR = Path.home() / ".local" / "share" / "orca-autopilot"
 DEFAULT_PLUGIN_KEY = "local.issue-autopilot"
-DEFAULT_RELEASE_REPO = "Niall-Young/orca-autopilot"
+RELEASE_SOURCE = Path("github-issue-workflow-update") / "release-source.json"
+UPSTREAM_REPOSITORY = "/".join(("niall-young", "orca-autopilot"))
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 5000
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+VERSION_PATTERN = re.compile(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 FULL_BUNDLE_PREFIX = "github-issue-workflow-full-"
 CLI_NAMES = ("orca-autopilot", "orca-board")
 MANAGED_SKILLS = (
@@ -36,7 +48,10 @@ AGENT_SKILL_ROOTS: tuple[tuple[Path, Path], ...] = (
     (Path(".claude"), Path(".claude") / "skills"),
     (Path(".codex"), Path(".codex") / "skills"),
     (Path(".agents"), Path(".agents") / "skills"),
-    (Path(".gemini") / "antigravity-cli", Path(".gemini") / "antigravity-cli" / "skills"),
+    (
+        Path(".gemini") / "antigravity-cli",
+        Path(".gemini") / "antigravity-cli" / "skills",
+    ),
 )
 COPY_IGNORE = shutil.ignore_patterns(
     ".orca",
@@ -69,10 +84,7 @@ def resolve_tui_runtime(which=shutil.which) -> list[str]:
     bun = which("bun")
     if bun:
         return [bun]
-    node = which("node")
-    if node:
-        return [node]
-    raise RuntimeError("未找到 bun 或 node 运行时，请先安装 bun 或 Node.js >= 22。")
+    raise RuntimeError("Bun is required. Install it at https://bun.sh/")
 
 
 def build_tui_command(
@@ -106,7 +118,7 @@ def install_standalone_files(
     source_root: Path = REPO_ROOT,
     install_dir: Path | None = None,
 ) -> Path:
-    """Copy runtime files into an independent directory so the source checkout can be deleted."""
+    """Copy runtime files into a directory independent of the source checkout."""
     target_dir = (install_dir or DEFAULT_INSTALL_DIR).expanduser().resolve()
     src_root = source_root.resolve()
     if target_dir == src_root:
@@ -131,7 +143,8 @@ def install_standalone_files(
     scripts_dst.mkdir(parents=True, exist_ok=True)
     script_dst = scripts_dst / "orca-autopilot"
     shutil.copy2(script_src, script_dst)
-    script_dst.chmod(0o755)
+    if os.name != "nt":
+        script_dst.chmod(0o755)
 
     for skill in MANAGED_SKILLS:
         skill_src = src_root / skill
@@ -142,7 +155,7 @@ def install_standalone_files(
 
 
 def detect_skill_dirs(home: Path | None = None) -> list[Path]:
-    """Detect existing Agent runtime skill directories; fall back to ~/.agents/skills."""
+    """Find Agent runtime skill directories, defaulting to ~/.agents/skills."""
     base = (home or Path.home()).expanduser()
     detected: list[Path] = []
     for marker_rel, skills_rel in AGENT_SKILL_ROOTS:
@@ -158,13 +171,17 @@ def install_skills(
     skill_dirs: list[Path] | None = None,
     home: Path | None = None,
 ) -> dict[Path, list[str]]:
-    """Automatically install all bundled Skills into detected (or specified) Agent skill directories."""
+    """Install bundled Skills into detected or specified Agent skill directories."""
     src_root = source_root.resolve()
     missing = [s for s in MANAGED_SKILLS if not (src_root / s / "SKILL.md").is_file()]
     if missing:
         raise RuntimeError(f"安装包缺少内置 Skill：{', '.join(missing)}")
 
-    targets = [p.expanduser() for p in skill_dirs] if skill_dirs else detect_skill_dirs(home=home)
+    targets = (
+        [p.expanduser() for p in skill_dirs]
+        if skill_dirs
+        else detect_skill_dirs(home=home)
+    )
     installed: dict[Path, list[str]] = {}
     for target_root in targets:
         target_root.mkdir(parents=True, exist_ok=True)
@@ -182,7 +199,9 @@ def install_skills(
 def find_plugin(runner=run_cmd) -> tuple[dict | None, str | None]:
     res = runner(["orca", "plugin", "list", "--json"])
     if res.returncode != 0:
-        return None, (res.stderr.strip() or res.stdout.strip() or "orca plugin list failed")
+        return None, (
+            res.stderr.strip() or res.stdout.strip() or "orca plugin list failed"
+        )
     try:
         data = json.loads(res.stdout)
     except json.JSONDecodeError as exc:
@@ -240,7 +259,9 @@ def _run_with_approval(
             cmd_str = " ".join([*base_cmd, "--approve", fp])
             raise RuntimeError(f"插件尚未授权，请在终端运行：\n  {cmd_str}")
     if res.returncode != 0:
-        raise RuntimeError(f"{action_label}失败：{res.stderr.strip() or res.stdout.strip()}")
+        raise RuntimeError(
+            f"{action_label}失败：{res.stderr.strip() or res.stdout.strip()}"
+        )
     return res
 
 
@@ -252,8 +273,7 @@ def ensure_plugin_ready(
     *,
     dev_mode: bool = False,
 ) -> str:
-    if is_tty is None:
-        is_tty = sys.stdin.isatty()
+    interactive = bool(sys.stdin.isatty()) if is_tty is None else is_tty
 
     plugin, err = find_plugin(runner=runner)
     if err:
@@ -262,16 +282,20 @@ def ensure_plugin_ready(
         if err:
             raise RuntimeError(f"无法连接 Orca，请确认 Orca 已打开：{err}")
 
-    bundled_version = json.loads((plugin_dir / "orca-plugin.json").read_text())["version"]
+    bundled_version = json.loads((plugin_dir / "orca-plugin.json").read_text())[
+        "version"
+    ]
 
     if dev_mode:
-        if plugin is None or (plugin.get("isDev") and plugin.get("version") != bundled_version):
+        if plugin is None or (
+            plugin.get("isDev") and plugin.get("version") != bundled_version
+        ):
             _run_with_approval(
                 ["orca", "plugin", "dev", "load", str(plugin_dir)],
                 DEFAULT_PLUGIN_KEY,
                 "加载开发插件",
                 runner=runner,
-                is_tty=is_tty,
+                is_tty=interactive,
                 input_fn=input_fn,
             )
             plugin, err = find_plugin(runner=runner)
@@ -279,7 +303,15 @@ def ensure_plugin_ready(
                 raise RuntimeError(f"加载插件后仍未找到 {DEFAULT_PLUGIN_KEY}")
     else:
         if plugin is not None and plugin.get("isDev"):
-            runner(["orca", "plugin", "dev", "unload", plugin.get("pluginKey") or DEFAULT_PLUGIN_KEY])
+            runner(
+                [
+                    "orca",
+                    "plugin",
+                    "dev",
+                    "unload",
+                    plugin.get("pluginKey") or DEFAULT_PLUGIN_KEY,
+                ]
+            )
             plugin = None
 
         _run_with_approval(
@@ -287,7 +319,7 @@ def ensure_plugin_ready(
             DEFAULT_PLUGIN_KEY,
             "安装插件",
             runner=runner,
-            is_tty=is_tty,
+            is_tty=interactive,
             input_fn=input_fn,
         )
         plugin, err = find_plugin(runner=runner)
@@ -303,11 +335,28 @@ def ensure_plugin_ready(
             plugin_key,
             "启用插件",
             runner=runner,
-            is_tty=is_tty,
+            is_tty=interactive,
             input_fn=input_fn,
         )
 
     return plugin_key
+
+
+def _cli_path(bin_dir: Path, name: str) -> Path:
+    return bin_dir / (f"{name}.cmd" if os.name == "nt" else name)
+
+
+def _write_cli(path: Path, script: Path) -> None:
+    if os.name == "nt":
+        python = sys.executable.replace("%", "%%")
+        source = str(script).replace("%", "%%")
+        path.write_text(
+            "@setlocal DisableDelayedExpansion\n@chcp 65001 >NUL\n"
+            f'@"{python}" "{source}" %*\n',
+            encoding="utf-8",
+        )
+    else:
+        path.symlink_to(script)
 
 
 def install_cli(
@@ -318,14 +367,11 @@ def install_cli(
     target_bin = (bin_dir or (Path.home() / ".local" / "bin")).expanduser()
     source = (script_path or Path(__file__)).resolve()
     target_bin.mkdir(parents=True, exist_ok=True)
-
-    installed: list[Path] = []
-    for name in names:
-        link_path = target_bin / name
-        if link_path.is_symlink() or link_path.exists():
-            link_path.unlink()
-        link_path.symlink_to(source)
-        installed.append(link_path)
+    installed = [_cli_path(target_bin, name) for name in names]
+    for path in installed:
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+        _write_cli(path, source)
     return installed
 
 
@@ -337,13 +383,12 @@ def launch_tui(target: Path, *, title: str | None = None) -> int:
 
 def read_installed_version(root: Path = REPO_ROOT) -> str | None:
     manifest = root / "orca-plugin.json"
-    if not manifest.is_file():
-        return None
     try:
-        version = json.loads(manifest.read_text(encoding="utf-8")).get("version")
-        return str(version).strip() if version else None
-    except (OSError, json.JSONDecodeError):
+        data: object = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return version.strip() or None if isinstance(version, str) else None
 
 
 def _github_token() -> str | None:
@@ -369,34 +414,93 @@ def _github_token() -> str | None:
     return result.stdout.strip() or None
 
 
-def _http_get_bytes(url: str, *, timeout: int = 30) -> bytes:
+class UpdateError(RuntimeError):
+    pass
+
+
+class ReleaseSource(NamedTuple):
+    repository: str
+    signer_workflow: str
+
+
+def read_release_source(root: Path) -> ReleaseSource:
+    path = root / RELEASE_SOURCE
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f"Cannot read release source {path}: {exc}") from exc
+    repo = data.get("repository") if isinstance(data, dict) else None
+    signer = data.get("signer_workflow") if isinstance(data, dict) else None
+    if (
+        not isinstance(repo, str)
+        or not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII)
+        or repo.lower() == UPSTREAM_REPOSITORY
+        or not isinstance(signer, str)
+        or not re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", signer, re.ASCII)
+    ):
+        raise UpdateError(f"Configure a fork repository and signer workflow in {path}")
+    return ReleaseSource(repo, signer)
+
+
+class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != "https":
+            raise UpdateError(f"Refusing non-HTTPS download redirect: {newurl}")
+        if parsed.hostname in {"github.com", "api.github.com"}:
+            path = urllib.parse.unquote(parsed.path).strip("/").lower()
+            if parsed.hostname == "api.github.com":
+                path = path.removeprefix("repos/")
+            if path == UPSTREAM_REPOSITORY or path.startswith(
+                f"{UPSTREAM_REPOSITORY}/"
+            ):
+                raise UpdateError(f"Refusing upstream download redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https(request: urllib.request.Request, *, timeout: int):
+    opener = urllib.request.build_opener(_HttpsRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
+def _download(
+    url: str, destination: BinaryIO | None = None, *, timeout: int = 30,
+) -> bytes:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
-        raise RuntimeError(f"仅允许通过 HTTPS 下载更新包：{url}")
-    headers = {
+        raise UpdateError(f"Download requires HTTPS: {url}")
+    api = parsed.hostname == "api.github.com"
+    req = urllib.request.Request(url, headers={
         "User-Agent": "orca-autopilot-cli",
-        "Accept": "application/vnd.github+json" if parsed.hostname == "api.github.com" else "*/*",
-    }
-    if parsed.hostname == "api.github.com":
-        token = _github_token()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-    auth = headers.pop("Authorization", None)
-    req = urllib.request.Request(url, headers=headers)
-    if auth:
-        req.add_unredirected_header("Authorization", auth)  # never follow a redirect with the token
+        "Accept": "application/vnd.github+json" if api else "*/*",
+    })
+    if api and (token := _github_token()):
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        with _open_https(req, timeout=timeout) as response:
+            if destination is None:
+                data = response.read(1024 * 1024 + 1)
+                if len(data) > 1024 * 1024:
+                    raise UpdateError(f"Release metadata exceeds download limit: {url}")
+                return data
+            total = 0
+            while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise UpdateError("Release archive exceeds download limit")
+                destination.write(chunk)
+            return b""
     except urllib.error.HTTPError as exc:
-        if exc.code == 403 and parsed.hostname == "api.github.com":
-            raise RuntimeError(
-                f"下载失败（{url}）：{exc}。"
-                "GitHub API 请求被限流或拒绝，请先运行 `gh auth login` 或设置 `GITHUB_TOKEN`/`GH_TOKEN` 环境变量后重试。"
-            ) from exc
-        raise RuntimeError(f"下载失败（{url}）：{exc}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"下载失败（{url}）：{exc}") from exc
+        hint = ""
+        if exc.code == 403 and api:
+            hint = " Run gh auth login or set GITHUB_TOKEN/GH_TOKEN to authenticate."
+        raise UpdateError(f"Download failed ({url}): {exc}.{hint}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise UpdateError(f"Download failed ({url}): {exc}") from exc
+
+
+def _http_get_bytes(url: str, *, timeout: int = 30) -> bytes:
+    return _download(url, timeout=timeout)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -420,9 +524,13 @@ def _resolve_latest_release_tag_via_redirect(repo: str, *, timeout: int = 30) ->
         if exc.code in (301, 302, 303, 307, 308):
             location = exc.headers.get("Location") if exc.headers else None
         else:
-            raise RuntimeError(f"解析最新 Release 重定向失败（{latest_url}）：{exc}") from exc
+            raise RuntimeError(
+                f"解析最新 Release 重定向失败（{latest_url}）：{exc}"
+            ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"解析最新 Release 重定向失败（{latest_url}）：{exc}") from exc
+        raise RuntimeError(
+            f"解析最新 Release 重定向失败（{latest_url}）：{exc}"
+        ) from exc
 
     if not location:
         raise RuntimeError(f"无法从 {latest_url} 解析最新 Release 版本号")
@@ -447,7 +555,12 @@ def _is_github_api_403_error(exc: Exception) -> bool:
     if isinstance(cause, urllib.error.HTTPError) and cause.code == 403:
         return True
     msg = str(exc).lower()
-    return "403" in msg and ("rate limit" in msg or "forbidden" in msg or "限流" in msg or "api.github.com" in msg)
+    return "403" in msg and (
+        "rate limit" in msg
+        or "forbidden" in msg
+        or "限流" in msg
+        or "api.github.com" in msg
+    )
 
 
 def _parse_sha256_file(text: str, expected_name: str) -> str:
@@ -462,84 +575,184 @@ def _parse_sha256_file(text: str, expected_name: str) -> str:
     raise RuntimeError(f"校验文件缺少 {expected_name} 的有效 SHA-256")
 
 
-def extract_verified_bundle(archive_path: Path, expected_sha256: str, dest_dir: Path) -> Path:
-    actual = hashlib.sha256(archive_path.read_bytes()).hexdigest().lower()
-    if actual != expected_sha256.lower():
-        raise RuntimeError(
-            f"更新包 SHA-256 校验失败：期望 {expected_sha256}，实际 {actual}"
-        )
-    dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, mode="r:gz") as tar:
-        members = tar.getmembers()
-        for member in members:
-            if member.issym() or member.islnk():
-                raise RuntimeError(f"拒绝解压包含链接的归档条目：{member.name}")
-            target = (dest_resolved / member.name).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise RuntimeError(f"拒绝解压越界路径：{member.name}")
-        tar.extractall(dest_resolved)
+def _archive_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(DOWNLOAD_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
 
+
+def _attested_digest(data: object, digest: str) -> bool:
+    if not isinstance(data, list):
+        return False
+    for entry in data:
+        result = entry.get("verificationResult") if isinstance(entry, dict) else None
+        statement = result.get("statement") if isinstance(result, dict) else None
+        subjects = statement.get("subject") if isinstance(statement, dict) else None
+        if isinstance(subjects, list):
+            for subject in subjects:
+                digests = subject.get("digest") if isinstance(subject, dict) else None
+                if isinstance(digests, dict) and digests.get("sha256") == digest:
+                    return True
+    return False
+
+
+def _verify_attestation(
+    archive: Path, sha256: str, source: ReleaseSource, tag: str,
+) -> None:
+    gh = shutil.which("gh")
+    if not gh:
+        raise UpdateError("gh is required to verify the release attestation")
+    command = [
+        gh, "attestation", "verify", str(archive), "--repo", source.repository,
+        "--signer-workflow", f"{source.repository}/{source.signer_workflow}",
+        "--source-ref", f"refs/tags/{tag}", "--format", "json",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, check=True, timeout=120)
+        data: object = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        detail = ""
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            detail = ": " + exc.stderr.decode("utf-8", errors="replace").strip()
+        raise UpdateError(f"Release attestation verification failed{detail}") from exc
+    if not _attested_digest(data, sha256):
+        raise UpdateError("Release attestation lacks the archive SHA-256 digest")
+
+
+def extract_verified_bundle(archive_path: Path, dest_dir: Path) -> Path:
+    dest_resolved = dest_dir.resolve()
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tar:
+            members: list[tarfile.TarInfo] = []
+            total = 0
+            for member in tar:
+                total += member.size
+                if (
+                    len(members) >= MAX_ARCHIVE_MEMBERS
+                    or total > MAX_UNCOMPRESSED_BYTES
+                ):
+                    raise UpdateError(
+                        "Release exceeds archive limit for members or bytes"
+                    )
+                if not (member.isfile() or member.isdir()) or member.size < 0:
+                    raise UpdateError(f"Unsupported archive entry: {member.name}")
+                target = (dest_resolved / member.name).resolve()
+                if dest_resolved not in target.parents:
+                    raise UpdateError(
+                        f"Archive entry escapes destination: {member.name}"
+                    )
+                members.append(member)
+            dest_resolved.mkdir()
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(dest_resolved, members=members, filter="data")
+            else:
+                tar.extractall(dest_resolved, members=members)
+    except (tarfile.TarError, EOFError) as exc:
+        raise UpdateError(f"Invalid release archive: {exc}") from exc
     roots = [
-        p for p in dest_resolved.iterdir()
-        if p.is_dir() and (p / "orca-plugin.json").is_file()
+        path for path in dest_resolved.iterdir()
+        if path.is_dir() and (path / "orca-plugin.json").is_file()
     ]
     if len(roots) != 1:
-        raise RuntimeError("更新包目录结构无效：未找到包含 orca-plugin.json 的唯一根目录")
+        raise UpdateError("Release archive must contain one Orca plugin root directory")
     return roots[0]
+
+
+def _version(value: str) -> tuple[int, int, int]:
+    match = VERSION_PATTERN.fullmatch(value)
+    if not match:
+        raise UpdateError(f"Invalid release version: {value}")
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
+
+
+def _reject_downgrade(tag: str, installed_version: str | None) -> None:
+    if installed_version and _version(tag) < _version(installed_version):
+        raise UpdateError(f"Refusing to downgrade {installed_version} to {tag}")
+
+
+def _release_asset_urls(repo: str, tag: str, assets: object) -> tuple[str, str]:
+    archive_name = f"{FULL_BUNDLE_PREFIX}{tag}.tar.gz"
+    if not isinstance(assets, list):
+        raise UpdateError(f"Release {tag} is missing assets")
+    urls: list[str] = []
+    for name in (archive_name, f"{archive_name}.sha256"):
+        url = next((item.get("browser_download_url") for item in assets
+                    if isinstance(item, dict) and item.get("name") == name), None)
+        if not isinstance(url, str):
+            raise UpdateError(f"Release {tag} is missing asset {name}")
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError as exc:
+            raise UpdateError(f"Invalid release asset URL: {url}") from exc
+        repo_path = f"/{repo}/"
+        if (
+            parsed.scheme != "https" or parsed.netloc.lower() != "github.com"
+            or parsed.path[:len(repo_path)].lower() != repo_path.lower()
+            or parsed.path[len(repo_path):] != f"releases/download/{tag}/{name}"
+            or parsed.query or parsed.fragment
+        ):
+            raise UpdateError(
+                f"Release asset URL is outside the configured fork: {url}"
+            )
+        urls.append(url)
+    return urls[0], urls[1]
 
 
 def fetch_latest_release_bundle(
     dest_dir: Path,
     *,
-    repo: str = DEFAULT_RELEASE_REPO,
-    fetcher=_http_get_bytes,
+    source: ReleaseSource,
+    installed_version: str | None = None,
     latest_tag_resolver=_resolve_latest_release_tag_via_redirect,
 ) -> tuple[Path, str]:
+    repo = source.repository
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
-        release = json.loads(fetcher(api_url).decode("utf-8"))
-    except (RuntimeError, urllib.error.HTTPError) as exc:
+        release: object = json.loads(_http_get_bytes(api_url))
+    except ValueError as exc:
+        raise UpdateError(f"Invalid release metadata from {repo}") from exc
+    except RuntimeError as exc:
         if not _is_github_api_403_error(exc):
             raise
         try:
             tag = latest_tag_resolver(repo)
         except RuntimeError as fallback_exc:
-            msg = str(exc)
-            if "gh auth login" not in msg and "GITHUB_TOKEN" not in msg:
-                msg = (
-                    f"{msg}。"
-                    "GitHub API 请求被限流或拒绝，请先运行 `gh auth login` 或设置 `GITHUB_TOKEN`/`GH_TOKEN` 环境变量后重试。"
-                )
-            raise RuntimeError(f"{msg}（免 API 重定向回退也失败：{fallback_exc}）") from exc
+            raise UpdateError(
+                f"{exc} Latest release redirect failed: {fallback_exc}"
+            ) from exc
+        _version(tag)
         archive_name = f"{FULL_BUNDLE_PREFIX}{tag}.tar.gz"
-        checksum_name = f"{archive_name}.sha256"
         archive_url = f"https://github.com/{repo}/releases/download/{tag}/{archive_name}"
-        checksum_url = f"https://github.com/{repo}/releases/download/{tag}/{checksum_name}"
+        checksum_url = f"{archive_url}.sha256"
     else:
-        tag = str(release.get("tag_name") or "").strip()
-        if not tag:
-            raise RuntimeError(f"无法从 {repo} 获取最新 Release 版本号")
+        if not isinstance(release, dict) or not isinstance(
+            tag := release.get("tag_name"), str
+        ):
+            raise UpdateError(f"Missing release tag from {repo}")
+        _version(tag)
         archive_name = f"{FULL_BUNDLE_PREFIX}{tag}.tar.gz"
-        checksum_name = f"{archive_name}.sha256"
-        assets = release.get("assets") or []
-        archive_url = next(
-            (str(a.get("browser_download_url")) for a in assets if a.get("name") == archive_name),
-            None,
+        archive_url, checksum_url = _release_asset_urls(
+            repo, tag, release.get("assets")
         )
-        checksum_url = next(
-            (str(a.get("browser_download_url")) for a in assets if a.get("name") == checksum_name),
-            None,
-        )
-        if not archive_url or not checksum_url:
-            raise RuntimeError(f"Release {tag} 缺少完整安装包资产（{archive_name} / {checksum_name}）")
-
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not tag.startswith("v"):
+        raise UpdateError(f"Invalid release tag: {tag}")
+    _reject_downgrade(tag, installed_version)
     archive_path = dest_dir / archive_name
-    archive_path.write_bytes(fetcher(archive_url))
-    checksum_text = fetcher(checksum_url).decode("utf-8")
+    with archive_path.open("wb") as stream:
+        _download(archive_url, stream)
+    try:
+        checksum_text = _http_get_bytes(checksum_url).decode("utf-8")
+    except UnicodeError as exc:
+        raise UpdateError(f"Invalid SHA-256 checksum for {archive_name}") from exc
     expected_sha = _parse_sha256_file(checksum_text, archive_name)
-    extracted = extract_verified_bundle(archive_path, expected_sha, dest_dir / "extracted")
-    return extracted, tag
+    actual_sha = _archive_sha256(archive_path)
+    if actual_sha != expected_sha:
+        raise UpdateError(f"Release archive SHA-256 mismatch: {archive_name}")
+    _verify_attestation(archive_path, actual_sha, source, tag)
+    return archive_path, tag
 
 
 def refresh_installed_runtimes(
@@ -547,18 +760,163 @@ def refresh_installed_runtimes(
     *,
     runner=run_cmd,
 ) -> dict | None:
-    admin_script = runtime_root / "github-issue-autopilot" / "scripts" / "autopilot_admin.py"
+    admin_script = (
+        runtime_root / "github-issue-autopilot" / "scripts" / "autopilot_admin.py"
+    )
     if not admin_script.is_file():
         return None
     res = runner([sys.executable, str(admin_script), "refresh-runtimes", "--all"])
     if res.returncode != 0:
         raise RuntimeError(
-            f"刷新已安装 Autopilot runtime 失败：{res.stderr.strip() or res.stdout.strip()}"
+            "刷新已安装 Autopilot runtime 失败："
+            f"{res.stderr.strip() or res.stdout.strip()}"
         )
     try:
         return json.loads(res.stdout)
     except json.JSONDecodeError:
         return {"status": "refreshed", "installations": 0, "repositories": []}
+
+
+def _update_lock_path() -> Path:
+    return Path.home() / ".orca-autopilot" / "update.lock"
+
+
+def _lock_owner(lock: Path) -> str:
+    try:
+        return (lock / "owner.json").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return "owner unavailable"
+
+
+@contextmanager
+def _update_lock() -> Iterator[None]:
+    lock = _update_lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(lock)
+    except FileExistsError as exc:
+        raise UpdateError(f"Update lock held at {lock}: {_lock_owner(lock)}") from exc
+    try:
+        (lock / "owner.json").write_text(json.dumps({
+            "pid": os.getpid(), "host": socket.gethostname(), "tool": "orca-autopilot",
+            "started": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+        yield
+    finally:
+        shutil.rmtree(lock)
+
+
+def _force_unlock() -> int:
+    lock = _update_lock_path()
+    if not lock.is_dir():
+        return 0
+    owner = _lock_owner(lock)
+    print(f"Update lock at {lock}: {owner}")
+    try:
+        answer = input("Confirm the owner is gone [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        raise UpdateError("Update lock kept")
+    if _lock_owner(lock) != owner:
+        raise UpdateError(f"Update lock owner changed at {lock}")
+    shutil.rmtree(lock)
+    return 0
+
+
+def _exists(path: Path) -> bool:
+    return path.is_symlink() or path.exists()
+
+
+def _remove(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path)
+
+
+@dataclass
+class InstallTarget:
+    path: Path
+    build: Callable[[Path], object]
+    ready: bool = False
+    saved: bool = False
+    installed: bool = False
+
+    @property
+    def stage(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.new-{os.getpid()}")
+
+    @property
+    def backup(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.old-{os.getpid()}")
+
+
+@contextmanager
+def _swap_targets(targets: list[InstallTarget]) -> Iterator[None]:
+    paths = {target.path for target in targets}
+    if len(paths) != len(targets):
+        raise UpdateError("Duplicate installation targets")
+    roots: dict[Path, InstallTarget] = {}
+    children: dict[Path, list[InstallTarget]] = {}
+    for target in sorted(targets, key=lambda entry: len(entry.path.parts)):
+        parent = next((path for path in target.path.parents if path in roots), None)
+        if parent is None:
+            roots[target.path] = target
+        else:
+            children.setdefault(parent, []).append(target)
+    targets = list(roots.values())
+    for target in targets:
+        for artifact in (target.stage, target.backup):
+            if _exists(artifact):
+                raise UpdateError(
+                    f"Previous update artifact requires recovery: {artifact}"
+                )
+    try:
+        for target in targets:
+            target.path.parent.mkdir(parents=True, exist_ok=True)
+            target.ready = True
+            target.build(target.stage)
+            # Nested destinations are part of their parent directory's swap.
+            for child in children.get(target.path, []):
+                path = target.stage / child.path.relative_to(target.path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _remove(path)
+                child.build(path)
+        for target in targets:
+            if _exists(target.path):
+                os.replace(target.path, target.backup)
+                target.saved = True
+            os.replace(target.stage, target.path)
+            target.installed = True
+        yield
+    except BaseException as exc:
+        failures: list[str] = []
+        for target in reversed(targets):
+            try:
+                if target.installed:
+                    _remove(target.path)
+                if target.saved:
+                    os.replace(target.backup, target.path)
+            except OSError as rollback_exc:
+                recovery = target.backup if target.saved else target.path
+                failures.append(f"Recovery required at {recovery}: {rollback_exc}")
+            if target.ready:
+                try:
+                    _remove(target.stage)
+                except OSError as cleanup_exc:
+                    failures.append(f"Cannot clean {target.stage}: {cleanup_exc}")
+        if failures:
+            raise UpdateError("\n".join([str(exc), *failures])) from exc
+        raise
+    else:
+        for target in targets:
+            if target.saved:
+                _remove(target.backup)
+
+
+def _install_path(args: argparse.Namespace) -> Path:
+    return Path(args.install_dir or DEFAULT_INSTALL_DIR).expanduser().resolve()
 
 
 def perform_install(
@@ -567,38 +925,62 @@ def perform_install(
     *,
     is_update: bool = False,
 ) -> int:
-    if args.dev:
-        runtime_root = source_root.resolve()
-    else:
-        install_dir = Path(args.install_dir).expanduser() if args.install_dir else None
-        runtime_root = install_standalone_files(source_root=source_root, install_dir=install_dir)
+    source_root = source_root.resolve()
+    runtime_root = source_root if args.dev else _install_path(args)
+    targets: list[InstallTarget] = []
+    if runtime_root != source_root:
+        targets.append(InstallTarget(
+            runtime_root, lambda path: install_standalone_files(source_root, path),
+        ))
+    default_bin = Path.home() / ".local" / "bin"
+    installed_dir = Path(args.bin_dir or default_bin).expanduser().resolve()
+    cli_script = runtime_root / "scripts" / "orca-autopilot"
+    installed = [_cli_path(installed_dir, name) for name in CLI_NAMES]
+    for path in installed:
+        targets.append(InstallTarget(path, lambda stage: _write_cli(stage, cli_script)))
+    skill_dirs: list[Path] = []
+    if not args.no_skills:
+        roots = [Path(path).expanduser() for path in args.skills_dir or []]
+        skill_dirs = list(
+            dict.fromkeys(path.resolve() for path in roots or detect_skill_dirs())
+        )
+        for skill in MANAGED_SKILLS:
+            skill_src = (source_root / skill).resolve()
+            if not (skill_src / "SKILL.md").is_file():
+                raise UpdateError(f"Missing bundled skill: {skill_src}")
+            for root in skill_dirs:
+                if skill_src != root / skill:
+                    targets.append(
+                        InstallTarget(
+                            root / skill,
+                            lambda path, src=skill_src: _copy_dir_clean(src, path),
+                        )
+                    )
+
+    refreshed = None
+    with _swap_targets(targets):
+        if not args.no_refresh_runtimes:
+            # Admin refresh rolls back managed runtime files and schedules on error.
+            refreshed = refresh_installed_runtimes(runtime_root)
+
+    if runtime_root != source_root:
         action_word = "更新" if is_update else "独立安装"
         print(f"已{action_word}运行文件到：{runtime_root}")
-
-    bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else None
-    cli_script = runtime_root / "scripts" / "orca-autopilot"
-    installed = install_cli(bin_dir=bin_dir, script_path=cli_script)
-    installed_dir = installed[0].parent
-    print("已安装终端命令：" + ", ".join(str(p) for p in installed))
-    path_entries = [
-        Path(p).expanduser().resolve()
-        for p in os.environ.get("PATH", "").split(os.pathsep)
-        if p
-    ]
-    if installed_dir.resolve() not in path_entries:
+    print("已安装终端命令：" + ", ".join(str(path) for path in installed))
+    if installed_dir not in {
+        Path(path).expanduser().resolve()
+        for path in os.environ.get("PATH", "").split(os.pathsep) if path
+    }:
+        if os.name == "nt":
+            print(f"請將 {installed_dir} 加入使用者 PATH。")
+        else:
+            print(f'請將命令目錄加入 PATH：export PATH="{installed_dir}:$PATH"')
+    if skill_dirs:
+        print("已自动同步内置 Skill 到：" + ", ".join(map(str, skill_dirs)))
+    if refreshed and int(refreshed.get("installations") or 0) > 0:
+        repos = ", ".join(refreshed.get("repositories") or [])
         print(
-            f"提示：请将 {installed_dir} 加入 PATH，例如：\n"
-            f'  export PATH="{installed_dir}:$PATH"'
-        )
-
-    if not args.no_skills:
-        skill_dirs = [Path(p) for p in args.skills_dir] if args.skills_dir else None
-        skill_results = install_skills(source_root=runtime_root, skill_dirs=skill_dirs)
-        print(
-            "已自动同步内置 Skill（"
-            + ", ".join(MANAGED_SKILLS)
-            + "）到："
-            + ", ".join(str(d) for d in skill_results)
+            f"已刷新 {refreshed['installations']} 个仓库的 Autopilot runtime ({repos})"
         )
 
     if not args.no_plugin:
@@ -609,22 +991,14 @@ def perform_install(
             )
             mode_label = "开发模式" if args.dev else "正式"
             print(
-                f"Orca Autopilot {mode_label}插件已就绪（点击状态栏或按 Cmd+Shift+I 可在终端打开控制台）。"
+                f"Orca Autopilot {mode_label}插件已就绪"
+                "（点击状态栏或按 Cmd+Shift+I 可在终端打开控制台）。"
             )
         except (RuntimeError, FileNotFoundError) as exc:
-            print(f"提示：Orca 状态栏插件跳过（{exc}），不影响终端直接运行 `orca-autopilot`。")
-
-    if not args.no_refresh_runtimes:
-        try:
-            refreshed = refresh_installed_runtimes(runtime_root)
-            if refreshed and int(refreshed.get("installations") or 0) > 0:
-                repos = ", ".join(refreshed.get("repositories") or [])
-                print(
-                    f"已刷新 {refreshed['installations']} 个仓库的 Autopilot runtime"
-                    + (f"：{repos}" if repos else "")
-                )
-        except RuntimeError as exc:
-            print(f"提示：{exc}")
+            print(
+                f"提示：Orca 状态栏插件跳过（{exc}），"
+                "不影响终端直接运行 `orca-autopilot`。"
+            )
 
     if is_update:
         new_version = read_installed_version(runtime_root)
@@ -640,7 +1014,7 @@ def perform_install(
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="orca-autopilot",
-        description="在当前终端运行 Orca Autopilot 控制台 (TUI)，支持鼠标点击与快捷键。",
+        description="在当前终端运行 Orca Autopilot 控制台 (TUI)。",
     )
     parser.add_argument(
         "path",
@@ -656,23 +1030,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--install",
         action="store_true",
-        help="独立安装 orca-autopilot（含兼容别名 orca-board）、全部内置 Skill 及 Orca 正式插件，安装后可安全删除源码目录",
+        help=("独立安装 orca-autopilot（含兼容别名 orca-board）、"
+              "全部内置 Skill 及 Orca 正式插件，安装后可安全删除源码目录"),
     )
     parser.add_argument(
         "--update",
         action="store_true",
-        help="一键更新本机 orca-autopilot 运行文件、内置 Skill、Orca 插件与已安装的 Autopilot runtime",
+        help=("一键更新本机 orca-autopilot 运行文件、内置 Skill、"
+              "Orca 插件与已安装的 Autopilot runtime"),
     )
     parser.add_argument(
-        "--from",
-        dest="source_from",
-        default=None,
-        help="配合 --update 使用，直接从指定本地源码目录同步更新（默认从 GitHub 最新 Release 下载）",
+        "--source-from", "--from", dest="source_from",
+        help="配合 --update 使用，直接从指定本地源码目录同步更新",
     )
     parser.add_argument(
-        "--repo",
-        default=DEFAULT_RELEASE_REPO,
-        help=f"配合 --update 使用，指定 GitHub Release 仓库（默认 {DEFAULT_RELEASE_REPO}）",
+        "--force-unlock", action="store_true",
+        help="確認更新鎖的持有者已退出後，移除更新鎖",
     )
     parser.add_argument(
         "--dev",
@@ -697,7 +1070,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--install-dir",
         default=None,
-        help="配合 --install/--update 使用，指定独立安装目录（默认 ~/.local/share/orca-autopilot）",
+        help=("配合 --install/--update 使用，指定独立安装目录"
+              "（默认 ~/.local/share/orca-autopilot）"),
     )
     parser.add_argument(
         "--bin-dir",
@@ -708,7 +1082,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--skills-dir",
         action="append",
         default=None,
-        help="配合 --install/--update 使用，指定 Skill 安装目录（可重复传入；默认自动检测已安装的 Agent 运行时）",
+        help=("配合 --install/--update 使用，指定 Skill 安装目录"
+              "（可重复传入，默认自动检测已安装的 Agent 运行时）"),
     )
     return parser.parse_args(argv)
 
@@ -719,30 +1094,46 @@ def main(argv: list[str] | None = None) -> int:
         is_update = bool(args.update) or (
             args.path == "update" and not (Path.cwd() / "update").exists()
         )
+        if args.force_unlock:
+            return _force_unlock()
         if is_update:
             if args.source_from:
                 src = Path(args.source_from).expanduser().resolve()
                 if not (src / "orca-plugin.json").is_file():
-                    raise RuntimeError(f"指定的源码目录缺少 orca-plugin.json：{src}")
-                return perform_install(src, args, is_update=True)
-            current_ver = read_installed_version(REPO_ROOT)
+                    raise UpdateError(f"指定的源码目录缺少 orca-plugin.json：{src}")
+                with _update_lock():
+                    return perform_install(src, args, is_update=True)
+
+            if args.dev:
+                raise UpdateError("Use --source-from with --dev when updating")
+            source = read_release_source(REPO_ROOT)
+            install_dir = _install_path(args)
+            current = read_installed_version(install_dir) or read_installed_version(
+                REPO_ROOT
+            )
             with tempfile.TemporaryDirectory(prefix="orca-autopilot-update-") as tmp:
-                extracted_root, tag = fetch_latest_release_bundle(
-                    Path(tmp),
-                    repo=args.repo,
+                archive, tag = fetch_latest_release_bundle(
+                    Path(tmp), source=source, installed_version=current,
                 )
-                if current_ver:
-                    print(f"正在更新 Orca Autopilot：v{current_ver} → {tag}")
-                else:
-                    print(f"正在更新 Orca Autopilot：{tag}")
-                return perform_install(extracted_root, args, is_update=True)
+                with _update_lock():
+                    _reject_downgrade(tag, read_installed_version(install_dir))
+                    extracted = extract_verified_bundle(
+                        archive, Path(tmp) / "extracted"
+                    )
+                    if read_installed_version(extracted) != tag.removeprefix("v"):
+                        raise UpdateError(
+                            f"Release manifest version does not match {tag}"
+                        )
+                    print(f"正在更新 Orca Autopilot：{current or '—'} → {tag}")
+                    return perform_install(extracted, args, is_update=True)
 
         if args.install:
-            return perform_install(REPO_ROOT, args, is_update=False)
+            with _update_lock():
+                return perform_install(REPO_ROOT, args, is_update=False)
 
         target = Path(args.path).expanduser() if args.path else Path.cwd()
         return launch_tui(target, title=args.title)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
