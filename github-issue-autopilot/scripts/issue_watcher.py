@@ -4921,6 +4921,11 @@ def main() -> int:
                 else:
                     run_id = None
                     code = 0
+                    if sys.stdout.isatty():
+                        # autopilot_admin finds the coordinator by this title;
+                        # cmd.exe replaces the title Orca gave the tab.
+                        sys.stdout.write("\x1b]0;Issue Autopilot Coordinator\x07")
+                        sys.stdout.flush()
                     while True:
                         missing = runtime_workspace_error(config)
                         if missing:

@@ -149,6 +149,28 @@ class IssueWatcherTests(unittest.TestCase):
             self.assertEqual(0, WATCHER.main())
         self.assertIn("scheduler-paused", output.call_args.args[0])
 
+    def test_run_names_its_terminal_for_coordinator_detection(self) -> None:
+        # cmd.exe overwrites the Orca tab title; the watcher sets it back itself.
+        config = self.config()
+        config["schema_version"] = 3
+        config["scheduler"] = {"backend": "orca-automation", "automation_id": "auto-1"}
+        stdout = mock.Mock()
+        stdout.isatty.return_value = True
+        with (
+            mock.patch.object(
+                WATCHER.sys,
+                "argv",
+                ["issue_watcher.py", "run", "--config", str(self.root / "config.json")],
+            ),
+            mock.patch.object(WATCHER.sys, "stdout", stdout),
+            mock.patch.object(WATCHER, "load_config", return_value=config),
+            mock.patch.object(WATCHER, "runtime_workspace_error", return_value=None),
+            mock.patch.object(WATCHER, "scheduler_enabled", return_value=False),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(0, WATCHER.main())
+        stdout.write.assert_any_call("\x1b]0;Issue Autopilot Coordinator\x07")
+
     def test_run_exits_nonzero_when_scheduler_status_is_unavailable(self) -> None:
         config = self.config()
         config["schema_version"] = 3

@@ -371,6 +371,12 @@ def build_config(
     }
 
 
+def persisted_orca_cli(configured: str | None) -> str:
+    cli = orca_platform.resolve_orca_cli(configured)
+    # Orca's automation precheck runs without the Orca CLI on PATH.
+    return shutil.which(cli) or cli
+
+
 def orca_json(orca: str | None, *args: str) -> dict[str, Any]:
     cli = orca_platform.resolve_orca_cli(orca)
     style = "windows" if orca_platform.IS_WINDOWS else "posix"
@@ -524,11 +530,11 @@ def normalized_automation(value: dict[str, Any]) -> dict[str, Any]:
     if isinstance(workspace, dict):
         workspace = first_value(workspace, "selector", "id", "path")
         if isinstance(workspace, str) and Path(workspace).is_absolute():
-            workspace = f"path:{workspace}"
+            workspace = f"path:{Path(workspace)}"  # D:/x from Orca == D:\x
     if workspace is None:
         run_context = automation.get("runContext")
         if isinstance(run_context, dict) and isinstance(run_context.get("path"), str):
-            workspace = f"path:{run_context['path']}"
+            workspace = f"path:{Path(run_context['path'])}"
     session_mode = first_value(automation, "session_mode", "sessionMode")
     if session_mode is None:
         reused = first_value(automation, "reuseSession", "reuse_session")
@@ -660,7 +666,7 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
         connected = [
             item
             for item in terminals.get("result", {}).get("terminals", [])
-            if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+            if is_coordinator(item) and item.get("connected")
         ]
         if len(connected) == 1:
             return {
@@ -681,6 +687,14 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
         }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
         return {"status": "needs-recovery", "run_automation": True, "error": str(exc)}
+
+
+def is_coordinator(terminal: dict[str, Any]) -> bool:
+    title = str(terminal.get("title") or "")
+    # cmd.exe swaps the tab title for the running command line on Windows.
+    return title == COORDINATOR_TITLE or (
+        "issue_watcher.py" in title and '"run"' in title
+    )
 
 
 def ensure_coordinator(
@@ -707,7 +721,7 @@ def ensure_coordinator(
     existing = [
         item
         for item in terminals.get("result", {}).get("terminals", [])
-        if item.get("title") == COORDINATOR_TITLE and item.get("connected")
+        if is_coordinator(item) and item.get("connected")
     ]
     if len(existing) == 1:
         return {"status": "running", "terminal": existing[0].get("handle")}
@@ -721,6 +735,8 @@ def ensure_coordinator(
         if orca_platform.IS_WINDOWS
         else f"exec {shlex.join(argv)}"
     )
+    # The Windows launch line uses cmd quoting; Orca's default PowerShell rejects it.
+    shell = ("--shell", "cmd.exe") if orca_platform.IS_WINDOWS else ()
     created = orca_json(
         orca,
         "terminal",
@@ -731,6 +747,7 @@ def ensure_coordinator(
         COORDINATOR_TITLE,
         "--command",
         launch,
+        *shell,
     )
     terminal = created.get("result", {}).get("terminal", created.get("result", {}))
     return {"status": "started", "terminal": terminal.get("handle")}
@@ -876,7 +893,7 @@ def close_coordinators(config: dict[str, Any]) -> int:
         return 0
     closed = 0
     for item in terminals.get("result", {}).get("terminals", []):
-        if item.get("title") == COORDINATOR_TITLE and item.get("handle"):
+        if is_coordinator(item) and item.get("handle"):
             orca_json(orca, "terminal", "close", "--terminal", item["handle"])
             closed += 1
     return closed
@@ -1143,7 +1160,7 @@ def install(
     paths = build_paths(metadata["id"])
     config_path = Path(paths["config"])
     previous_config = read_config(config_path) if config_path.exists() else {}
-    orca = orca_platform.resolve_orca_cli(configured_orca(previous_config))
+    orca = persisted_orca_cli(configured_orca(previous_config))
     config = build_config(
         repo,
         metadata,

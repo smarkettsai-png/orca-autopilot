@@ -364,6 +364,14 @@ class AutopilotAdminTests(unittest.TestCase):
             str(first["config"]).startswith(str((self.root / "state").resolve()))
         )
 
+    def test_install_persists_absolute_orca_cli(self) -> None:
+        # Orca runs the precheck with its own PATH, which lacks the Orca CLI.
+        cli = str(self.root / "bin" / "orca.exe")
+        with mock.patch.object(ADMIN.shutil, "which", return_value=cli):
+            self.assertEqual(cli, ADMIN.persisted_orca_cli(None))
+        with mock.patch.object(ADMIN.shutil, "which", return_value=None):
+            self.assertEqual("orca-x", ADMIN.persisted_orca_cli("orca-x"))
+
     def test_config_uses_orca_and_user_selected_default_agent(self) -> None:
         paths = {
             "database": self.root / "state.sqlite3",
@@ -478,6 +486,30 @@ class AutopilotAdminTests(unittest.TestCase):
             result = ADMIN.automation_precheck(config)
         self.assertEqual("healthy", result["status"])
         self.assertFalse(result["run_automation"])
+        # cmd.exe replaces the tab title with the running command line.
+        cmd_title = {
+            "result": {
+                "terminals": [
+                    {
+                        "title": 'cmd.exe - "py.exe" '
+                        '"runtime\\issue_watcher.py" "run" "--config" "c.json"',
+                        "connected": True,
+                        "handle": "t1",
+                    }
+                ]
+            }
+        }
+        with mock.patch.object(
+            ADMIN,
+            "orca_json",
+            side_effect=[
+                ready,
+                {"result": {"repo": {"path": str(self.repo)}}},
+                cmd_title,
+            ],
+        ):
+            result = ADMIN.automation_precheck(config)
+        self.assertEqual("healthy", result["status"])
         with mock.patch.object(
             ADMIN,
             "orca_json",
@@ -665,6 +697,11 @@ class AutopilotAdminTests(unittest.TestCase):
         command_value = create_args[create_args.index("--command") + 1]
         if not PLATFORM.IS_WINDOWS:
             self.assertTrue(command_value.startswith("exec "))
+            self.assertNotIn("--shell", create_args)
+        else:
+            # The launch line uses cmd quoting; PowerShell rejects it as a ParserError.
+            shell = create_args[create_args.index("--shell") + 1]
+            self.assertEqual("cmd.exe", shell)
         self.assertIn("issue_watcher.py", command_value)
         self.assertIn("run", command_value)
 
@@ -931,6 +968,16 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertEqual(60, normalized["precheck_timeout_seconds"])
         self.assertEqual(f"path:{self.repo}", normalized["workspace"])
         self.assertEqual("fresh", normalized["session_mode"])
+
+    def test_normalizes_forward_slash_workspace_path(self) -> None:
+        # Orca on Windows reports D:/repo while the config stores D:\repo.
+        for automation in (
+            {"runContext": {"path": self.repo.as_posix()}},
+            {"workspace": {"path": self.repo.as_posix()}},
+        ):
+            response = {"result": {"automation": automation}}
+            normalized = ADMIN.normalized_automation(response)
+            self.assertEqual(f"path:{self.repo}", normalized["workspace"])
 
     def test_github_command_retries_transient_eof(self) -> None:
         failed = subprocess.CompletedProcess(
