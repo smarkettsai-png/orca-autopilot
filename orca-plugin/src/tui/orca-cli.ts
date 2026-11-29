@@ -1545,8 +1545,8 @@ function runPython(
   options?: Parameters<CommandRunner>[2],
   findExecutable?: Parameters<typeof resolvePythonCommand>[0]
 ) {
-  const { which } = Bun
-  const [python, ...flags] = resolvePythonCommand(findExecutable ?? which)
+  // Read Bun lazily: Orca's plugin test runner imports this module under Node.
+  const [python, ...flags] = resolvePythonCommand(findExecutable ?? ((name) => Bun.which(name)))
   return runner(python, [...flags, ...args], options)
 }
 
