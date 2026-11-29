@@ -867,7 +867,7 @@ class Ledger:
         registered = (isinstance(worktree_value, str) and Path(worktree_value).is_absolute()
                       and Path(worktree_value).resolve() in worktree_paths(repo))
         if registered:
-            validate_attempt(repo, attempt)
+            validate_attempt(repo, attempt, url=url)
             result = command(["git", "-C", str(repo), "merge", "--no-ff", "--no-edit",
                               attempt["head_sha"]])
             if result.returncode:
@@ -1224,6 +1224,7 @@ def validate_attempt(
     attempt: dict[str, Any],
     *,
     require_repair_ledger: bool = True,
+    url: str | None = None,
 ) -> None:
     required = ("run_id", "worktree_path", "branch", "base_sha", "head_sha")
     if any(not isinstance(attempt.get(key), str) or not attempt[key] for key in required):
@@ -1245,7 +1246,15 @@ def validate_attempt(
             raise WatcherError("lite receipt has no new commits beyond base SHA")
         return
     state = repair_run_state(repo, attempt["run_id"])
+    receipts = state.get("receipts")
+    if not isinstance(receipts, dict):
+        receipts = {}
+    commit_receipts = [item.get("value") for item in receipts.values()
+                       if isinstance(item, dict) and item.get("kind") == "commit"]
+    # shortcut: workers are not required to record a commit receipt, so the HEAD is bound only when one exists.
     if (state.get("base_sha") != attempt["base_sha"]
+            or (url is not None and state.get("source_url") != url)
+            or (commit_receipts and attempt["head_sha"] not in commit_receipts)
             or state.get("state") not in {"REVIEW", "AWAIT_PUBLICATION_APPROVAL"}):
         raise WatcherError("repair run ledger does not confirm a reviewed local result")
 
@@ -1596,6 +1605,7 @@ def verified_receipt(
                 repository["repo_path"],
                 {**expected, **fields, "orca_worktree_id": run.get("orca_worktree_id")},
                 require_repair_ledger=(worker_mode != "lite"),
+                url=run.get("url"),
             )
         except WatcherError as exc:
             return "needs-human", f"unverified success receipt: {exc}", fields
@@ -2212,9 +2222,12 @@ def evaluate_pr_checks(rollup: Any) -> tuple[str, str]:
     return "passed", f"all {len(rollup)} CI check(s) passed"
 
 
-def merge_github_pr(pr_url: str, method: str) -> None:
+def merge_github_pr(pr_url: str, method: str, head_sha: str) -> None:
+    if not head_sha:
+        raise WatcherError("PR head SHA is unknown; refusing to merge an unpinned head")
     flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}[method]
-    result = command(["gh", "pr", "merge", pr_url, flag, "--delete-branch"])
+    # Pin the merge to the head CI was evaluated on, so a later push cannot slip in.
+    result = command(["gh", "pr", "merge", pr_url, flag, "--delete-branch", "--match-head-commit", head_sha])
     if result.returncode:
         state = github_pr_view(pr_url)
         if state.get("state") != "MERGED":
@@ -2642,7 +2655,7 @@ def reconcile_pull_requests(
             })
             continue
         try:
-            merge_github_pr(pr_url, merge_method)
+            merge_github_pr(pr_url, merge_method, str(pr.get("headRefOid") or ""))
         except WatcherError as exc:
             summary = f"automatic PR merge failed ({pr_url}): {exc}"
             ledger.finish(attempt["node_id"], attempt["attempt_number"], "needs-human", summary=summary)

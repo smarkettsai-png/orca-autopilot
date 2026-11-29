@@ -913,6 +913,27 @@ class IssueWatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(WATCHER.WatcherError, "repair worktree"):
             WATCHER.validate_attempt(self.repo, invalid)
 
+    def test_success_receipt_must_match_reviewed_commit_and_issue(self) -> None:
+        worktree = self.root / "repair-worktree"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-b", "repair/issue-1-attempt-1",
+             str(worktree), "HEAD"], check=True, stdout=subprocess.PIPE,
+        )
+        sha = subprocess.run(
+            ["git", "-C", str(worktree), "rev-parse", "HEAD"], check=True, text=True,
+            stdout=subprocess.PIPE,
+        ).stdout.strip()
+        url = self.issue()["url"]
+        WATCHER.validate_attempt(self.repo, self.repair_evidence(worktree, "repair/issue-1-attempt-1", sha, sha),
+                                 url=url)
+        other_review = self.repair_evidence(worktree, "repair/issue-1-attempt-1", sha, "f" * 40)
+        other_review["head_sha"] = sha  # the live HEAD is not the commit the ledger reviewed
+        with self.assertRaisesRegex(WATCHER.WatcherError, "reviewed local result"):
+            WATCHER.validate_attempt(self.repo, other_review, url=url)
+        evidence = self.repair_evidence(worktree, "repair/issue-1-attempt-1", sha, sha)
+        with self.assertRaisesRegex(WATCHER.WatcherError, "reviewed local result"):
+            WATCHER.validate_attempt(self.repo, evidence, url="https://github.com/owner/repo/issues/999")
+
     def test_receipt_identity_must_match_coordinator_assignment(self) -> None:
         repository = {"repo_path": self.repo}
         run = {"run_id": "assigned", "worktree_path": "/assigned", "branch": "repair/assigned"}
@@ -1346,6 +1367,7 @@ class IssueWatcherTests(unittest.TestCase):
             "number": 42, "url": "https://github.com/owner/repo/pull/42",
             "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
             "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "headRefOid": "a" * 40,
         }), mock.patch.object(WATCHER, "merge_github_pr") as merge_pr, mock.patch.object(
             WATCHER, "close_github_issue"
         ) as close_issue, mock.patch.object(WATCHER, "cleanup_attempt") as cleanup, mock.patch.object(
@@ -1353,7 +1375,7 @@ class IssueWatcherTests(unittest.TestCase):
         ):
             merged = WATCHER.reconcile_pull_requests(config, ledger)
         self.assertEqual("merged", merged[0]["status"])
-        merge_pr.assert_called_once_with("https://github.com/owner/repo/pull/42", "squash")
+        merge_pr.assert_called_once_with("https://github.com/owner/repo/pull/42", "squash", "a" * 40)
         close_issue.assert_called_once_with(issue1["url"])
         cleanup.assert_called_once()
         self.assertEqual("merged", ledger.snapshot()["issues"][0]["status"])
@@ -2086,6 +2108,7 @@ class IssueWatcherTests(unittest.TestCase):
             "mergeStateStatus": "CLEAN",
             "baseRefName": "main",
             "headRefName": "repair/issue-90",
+            "headRefOid": "b" * 40,
         }
 
         # 1. Active local direct-dev lock defers auto-merge
@@ -2122,7 +2145,7 @@ class IssueWatcherTests(unittest.TestCase):
              mock.patch.object(WATCHER, "cleanup_attempt"), \
              mock.patch.object(WATCHER, "sync_local_base_branch", return_value={"status": "up-to-date"}):
             updated_ok = WATCHER.reconcile_pull_requests(config, ledger)
-        merge_mock.assert_called_once_with("https://github.com/owner/repo/pull/90", "squash")
+        merge_mock.assert_called_once_with("https://github.com/owner/repo/pull/90", "squash", "b" * 40)
         self.assertEqual("merged", updated_ok[0]["status"])
 
 

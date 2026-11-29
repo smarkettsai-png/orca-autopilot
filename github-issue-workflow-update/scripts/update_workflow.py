@@ -83,7 +83,10 @@ def request_bytes(url: str, accept: str = "application/octet-stream") -> bytes:
         token = github_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
+    auth = headers.pop("Authorization", None)
     request = urllib.request.Request(url, headers=headers)
+    if auth:
+        request.add_unredirected_header("Authorization", auth)  # never follow a redirect with the token
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             length = response.headers.get("Content-Length")
@@ -143,7 +146,9 @@ def parse_checksum(data: bytes, archive_name: str) -> str:
 
 def safe_member_path(name: str) -> PurePosixPath:
     path = PurePosixPath(name)
-    if path.is_absolute() or not path.parts or any(part in {"", ".", ".."} for part in path.parts):
+    # Backslashes and drive colons are plain characters to POSIX but separators/roots to the Windows write.
+    if ("\\" in name or ":" in name or path.is_absolute() or not path.parts
+            or any(part in {"", ".", ".."} for part in path.parts)):
         raise UpdateError(f"unsafe archive path: {name}")
     return path
 

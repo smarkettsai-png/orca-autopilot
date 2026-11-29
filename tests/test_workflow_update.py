@@ -79,6 +79,22 @@ class WorkflowUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(UPDATE.UpdateError, "unsafe archive path"):
             UPDATE.unpack_and_validate(buffer.getvalue(), self.root / "unpacked", release)
 
+    def test_unpack_rejects_windows_separators_before_writing(self) -> None:
+        import io
+        import tarfile
+
+        root = f"{UPDATE.PRODUCT}-v0.1.0"
+        for name in (root + "/..\\..\\escaped.txt", root + "/C:escaped.txt"):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                info = tarfile.TarInfo(name)
+                info.size = 1
+                archive.addfile(info, io.BytesIO(b"x"))
+            with self.assertRaisesRegex(UPDATE.UpdateError, "unsafe archive path"):
+                UPDATE.unpack_and_validate(buffer.getvalue(), self.root / "a" / "b" / "unpacked",
+                                           {"version": "0.1.0", "tag": "v0.1.0"})
+        self.assertFalse((self.root / "a" / "escaped.txt").exists())
+
     def test_apply_overwrites_managed_skills_and_refreshes_runtimes(self) -> None:
         release, archive, checksum = self.release_asset()
         skills = self.legacy_skills()
@@ -213,6 +229,9 @@ class WorkflowUpdateTests(unittest.TestCase):
             )
         self.assertEqual("Bearer secret-token", captured[0].get_header("Authorization"))
         self.assertIsNone(captured[1].get_header("Authorization"))
+        redirected = UPDATE.urllib.request.HTTPRedirectHandler().redirect_request(
+            captured[0], None, 302, "Found", {}, "https://other.example/target")
+        self.assertIsNone(redirected.get_header("Authorization"))
 
 
 if __name__ == "__main__":
