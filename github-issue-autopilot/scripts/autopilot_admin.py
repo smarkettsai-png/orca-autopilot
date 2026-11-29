@@ -721,6 +721,8 @@ def ensure_coordinator(
         if orca_platform.IS_WINDOWS
         else f"exec {shlex.join(argv)}"
     )
+    # The Windows launch line uses cmd quoting; Orca's default PowerShell rejects it.
+    shell = ("--shell", "cmd.exe") if orca_platform.IS_WINDOWS else ()
     created = orca_json(
         orca,
         "terminal",
@@ -731,6 +733,7 @@ def ensure_coordinator(
         COORDINATOR_TITLE,
         "--command",
         launch,
+        *shell,
     )
     terminal = created.get("result", {}).get("terminal", created.get("result", {}))
     return {"status": "started", "terminal": terminal.get("handle")}

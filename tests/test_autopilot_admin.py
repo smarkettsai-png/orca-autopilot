@@ -665,6 +665,11 @@ class AutopilotAdminTests(unittest.TestCase):
         command_value = create_args[create_args.index("--command") + 1]
         if not PLATFORM.IS_WINDOWS:
             self.assertTrue(command_value.startswith("exec "))
+            self.assertNotIn("--shell", create_args)
+        else:
+            # The launch line uses cmd quoting; PowerShell rejects it as a ParserError.
+            shell = create_args[create_args.index("--shell") + 1]
+            self.assertEqual("cmd.exe", shell)
         self.assertIn("issue_watcher.py", command_value)
         self.assertIn("run", command_value)
 
