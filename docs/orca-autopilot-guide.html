@@ -159,7 +159,7 @@ python3 scripts/orca-autopilot --install</code></pre>
 		<li>
 			<p>打開控制台。點 Orca 狀態列的 <strong>Autopilot</strong>，或按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>。你也可以在任一專案目錄的終端執行：</p>
 			<pre><code>orca-autopilot</code></pre>
-			<p class="expect">找不到命令時，把 <code>~/.local/bin</code> 加進 <code>PATH</code>。Windows 的位置是 <code>%USERPROFILE%\.local\bin</code>，命令檔是 <code>orca-autopilot.cmd</code>。</p>
+			<p class="expect">找不到命令時，把 <code>~/.local/bin</code> 加進 <code>PATH</code>。Windows 的位置是 <code>%USERPROFILE%\.local\bin</code>，命令檔是 <code>orca-autopilot.cmd</code>。Git Bash 不會自動補 <code>.cmd</code>，所以在 Git Bash 裡要打 <code>orca-autopilot.cmd</code>。</p>
 		</li>
 		<li>
 			<p>在底部輸入框打一句需求，例如「登入頁在手機上按鈕被切掉」，再按 <kbd>Enter</kbd>。</p>
@@ -180,6 +180,24 @@ python3 scripts/orca-autopilot --install</code></pre>
 <!-- 3. How-to: daily use -->
 <section role="tabpanel" aria-labelledby="tab-daily" hidden="until-found"><div class="panel-body">
 	<h2>在控制台處理日常需求</h2>
+
+	<h3>先打開控制台</h3>
+	<p>控制台是一個在終端分頁裡執行的全螢幕畫面，不是網頁，也不是另一個視窗。選一種方式打開：</p>
+	<ul>
+		<li>點 Orca 視窗最下方狀態列的 <strong>Autopilot</strong>。</li>
+		<li>在 Orca 裡按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>。</li>
+		<li>在終端裡先切到專案目錄，再執行 <code>orca-autopilot</code>。在 Git Bash 裡要打完整的 <code>orca-autopilot.cmd</code>。</li>
+	</ul>
+	<p class="expect">前兩種方式會在 Orca 新開一個終端分頁，為目前的專案啟動控制台。控制台管理的是這個專案對應的 GitHub repo。</p>
+
+	<h3>認得畫面上的區塊</h3>
+	<ul>
+		<li><strong>最上方</strong>：Autopilot 狀態徽章。點它可以暫停或恢復自動處理。</li>
+		<li><strong>主區域</strong>：Issue 或 PR 清單。用 <code>/issues</code> 與 <code>/prs</code> 切換。</li>
+		<li><strong>右側</strong>：「待處理」佇列，只放需要你出手的事。</li>
+		<li><strong>最下方</strong>：輸入框。打一句需求按 <kbd>Enter</kbd> 就送出。輸入 <code>/</code> 會列出所有方斜線命令。</li>
+	</ul>
+	<p>要離開控制台，執行 <code>/quit</code>。</p>
 
 	<h3>選擇提單方式</h3>
 	<ul>
