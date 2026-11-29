@@ -1,0 +1,129 @@
+"""Platform boundary for commands issued by an Orca runtime."""
+
+from __future__ import annotations
+
+import ctypes
+import ntpath
+import os
+import posixpath
+import shlex
+import socket
+import sys
+from collections.abc import Mapping, Sequence
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Literal
+
+IS_WINDOWS = sys.platform == "win32"
+PathStyle = Literal["posix", "windows"]
+RUNTIME_FILES: tuple[str, ...] = (
+    "autopilot_admin.py", "issue_watcher.py", "orca_platform.py",
+)
+
+
+class UnsafeCommandArgument(ValueError):
+    """An argument cannot safely appear in a Windows scheduled command."""
+
+
+def scheduled_command(argv: Sequence[str]) -> str:
+    if not IS_WINDOWS:
+        return shlex.join(argv)
+
+    quoted = []
+    for arg in argv:
+        if any(char in arg for char in '"%!\r\n\x00'):
+            raise UnsafeCommandArgument(
+                "Unsafe character in Windows scheduled command argument"
+            )
+        # The native argv parser consumes a backslash before the closing quote.
+        trailing = len(arg) - len(arg.rstrip("\\"))
+        quoted.append('"' + arg + "\\" * trailing + '"')
+    return " ".join(quoted)
+
+
+def shell_argv(command: str) -> list[str]:
+    if IS_WINDOWS:
+        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+    return ["/bin/sh", "-c", command]
+
+
+def process_alive(pid: int) -> bool | None:
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except (OSError, OverflowError):
+            return None
+        return True
+
+    if pid > 0xFFFFFFFF:
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetExitCodeProcess.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        # ERROR_INVALID_PARAMETER indicates an absent process.
+        return False if ctypes.get_last_error() == 87 else None
+    try:
+        status = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(status)):
+            return None
+        return status.value == 259  # STILL_ACTIVE
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def resolve_orca_cli(configured: str | None) -> str:
+    return os.environ.get("ORCA_CLI_COMMAND") or configured or (
+        "orca-ide" if sys.platform.startswith("linux") else "orca"
+    )
+
+
+def host_identity() -> str:
+    return f"{socket.gethostname()}|{sys.platform}"
+
+
+@dataclass(frozen=True)
+class OrcaTarget:
+    cli: str
+    path_style: PathStyle
+
+    def argv(self, *args: str) -> list[str]:
+        return [self.cli, *args, "--json"]
+
+    def env(self, base: Mapping[str, str]) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in base.items()
+            if key.upper() not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}
+        }
+
+
+@dataclass(frozen=True)
+class WorktreeId:
+    repo_id: str
+    path: str
+
+    @classmethod
+    def parse(cls, value: str) -> WorktreeId:
+        repo_id, sep, path = value.partition("::")
+        if not sep:
+            raise ValueError("worktree ID must contain '::'")
+        return cls(repo_id, path)
+
+
+def same_path(a: str, b: str, style: PathStyle) -> bool:
+    if style == "windows":
+        left = ntpath.normcase(ntpath.normpath(a))
+        return left == ntpath.normcase(ntpath.normpath(b))
+    return posixpath.normpath(a) == posixpath.normpath(b)

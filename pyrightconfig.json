@@ -1,0 +1,35 @@
+{
+  "pythonVersion": "3.9",
+  "typeCheckingMode": "standard",
+  "include": [
+    "github-issue-autopilot/scripts/autopilot_admin.py",
+    "github-issue-autopilot/scripts/issue_watcher.py",
+    "github-issue-autopilot/scripts/orca_platform.py",
+    "github-issue-repair/scripts/run_state.py",
+    "github-issue-workflow-update/scripts/update_workflow.py",
+    "scripts/build_release.py",
+    "scripts/check.py",
+    "scripts/orca-autopilot",
+    "tests/echo_argv.py",
+    "tests/fake_gh.py",
+    "tests/fake_orca_cli.py",
+    "tests/support.py",
+    "tests/test_autopilot_admin.py",
+    "tests/test_issue_watcher.py",
+    "tests/test_orca_autopilot_cli.py",
+    "tests/test_orca_platform.py",
+    "tests/test_portability_scan.py",
+    "tests/test_run_state.py",
+    "tests/test_workflow_update.py"
+  ],
+  "extraPaths": [
+    "github-issue-autopilot/scripts",
+    "github-issue-repair/scripts",
+    "github-issue-workflow-update/scripts",
+    "tests"
+  ],
+  "exclude": [
+    ".archify",
+    "orca-plugin"
+  ]
+}

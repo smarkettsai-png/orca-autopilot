@@ -1,0 +1,11 @@
+{
+  "id": "remote-error-fixture",
+  "ok": false,
+  "error": {
+    "code": "remote_runtime_unavailable",
+    "message": "The paired fixture runtime is unavailable"
+  },
+  "_meta": {
+    "runtimeId": "runtime-fixture-local"
+  }
+}
