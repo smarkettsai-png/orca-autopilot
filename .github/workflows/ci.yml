@@ -19,7 +19,8 @@ jobs:
             python: "3.13"
           - os: ubuntu-latest
             python: "3.13"
-          - os: ubuntu-latest
+          # setup-python has no 3.9 build for ubuntu-latest (26.04).
+          - os: ubuntu-24.04
             python: "3.9"
     runs-on: ${{ matrix.os }}
     defaults:

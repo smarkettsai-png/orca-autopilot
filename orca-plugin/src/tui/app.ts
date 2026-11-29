@@ -1211,7 +1211,13 @@ export class IssueBoardTui {
 }
 
 if (import.meta.main) {
-  const { targetPath, title } = parseTuiCliArgs(process.argv.slice(2))
+  const argv = process.argv.slice(2)
+  // --help works without a TTY, so CI can smoke-test that the module graph loads.
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write('用法: orca-autopilot [项目目录] [--title 名称]\n')
+    process.exit(0)
+  }
+  const { targetPath, title } = parseTuiCliArgs(argv)
   const app = new IssueBoardTui(targetPath, { title })
   app.start()
 }
