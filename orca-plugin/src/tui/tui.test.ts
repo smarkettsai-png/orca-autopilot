@@ -1249,7 +1249,6 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
     { id: 'codex', name: 'Codex', isDefault: false }
   ]
   snapshot.piModels = ['openai/gpt-5']
-  internal.state.snapshot = snapshot
   const parser = new InputParser()
   const send = (text: string) => {
     for (const event of parser.feed(text)) internal.handleEvent(event)
@@ -1260,6 +1259,12 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
     return modal
   }
   const screen = () => renderTui(internal.state, 110, 30).diffOutput(null, null).output
+
+  // Before the board loads, a linked worktree cannot find its config, so a save would clear it.
+  send('/agent\r')
+  assert.equal(internal.state.modal.type, 'none')
+  assert.equal(internal.state.errorNotice, '看板仍在加载，请稍后再试')
+  internal.state.snapshot = snapshot
 
   send('/agent\r')
   assert.deepEqual(settings().agentIds, ['pi', 'codex', 'gemini'])

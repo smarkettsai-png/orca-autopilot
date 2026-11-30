@@ -396,7 +396,12 @@ export class IssueBoardTui {
 
   private openSettingsModal() {
     const snap = this.state.snapshot
-    const config = findAutopilotConfigForRepo(snap?.repoPath || this.targetPath, snap?.repository ?? null)
+    // A linked worktree needs the slug to find its config; a blank modal would save as a clear.
+    if (!snap) {
+      this.showError('看板仍在加载，请稍后再试')
+      return
+    }
+    const config = findAutopilotConfigForRepo(snap.repoPath || this.targetPath, snap.repository)
     // The pages are rebuilt below, so a malformed container would open as empty and save as a clear.
     if (!hasWorkTypeContainers(config?.workTypeLaunch)) {
       this.showError('work_type_launch 及各工作类型必须是对象')
