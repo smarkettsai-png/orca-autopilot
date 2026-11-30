@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -646,8 +647,6 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
     try:
         config = read_config(config_path)
         check_automation_host(config)
-        orca = configured_orca(config)
-        repository = config["repositories"][0]
         missing = workspace_error(config)
         if missing:
             try:
@@ -660,25 +659,13 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
                     "error": str(exc),
                     "state_preserved": True,
                 }
-        terminals = orca_json(
-            orca, "terminal", "list", "--worktree", f"path:{repository['repo_path']}"
-        )
-        connected = [
-            item
-            for item in terminals.get("result", {}).get("terminals", [])
-            if is_coordinator(item) and item.get("connected")
-        ]
-        if len(connected) == 1:
-            return {
-                "status": "healthy",
-                "run_automation": False,
-                "terminal": connected[0].get("handle"),
-            }
-        return {
-            "status": "needs-recovery",
-            "run_automation": True,
-            "connected_coordinators": len(connected),
-        }
+        if coordinator_running(config_path):
+            return {"status": "healthy", "run_automation": False}
+        # Restart it here: an Agent would only spend a turn on the same command.
+        coordinator = ensure_coordinator(config_path)
+        if coordinator["status"] == "started":
+            coordinator["status"] = "recovered"
+        return {"run_automation": False, **coordinator}
     except AutomationOwnershipError as exc:
         return {
             "status": "wrong-automation-host",
@@ -686,7 +673,18 @@ def automation_precheck(config_path: Path) -> dict[str, Any]:
             "error": str(exc),
         }
     except (AdminError, OSError, KeyError, json.JSONDecodeError) as exc:
-        return {"status": "needs-recovery", "run_automation": True, "error": str(exc)}
+        return {"status": "recovery-failed", "run_automation": False, "error": str(exc)}
+
+
+def coordinator_running(config_path: Path) -> bool:
+    # A tab title outlives its process; the watcher's lock does not.
+    lock = orca_platform.try_lock(
+        config_path.parent / orca_platform.COORDINATOR_LOCK_FILENAME
+    )
+    if lock is None:
+        return True
+    lock.close()
+    return False
 
 
 def is_coordinator(terminal: dict[str, Any]) -> bool:
@@ -723,8 +721,17 @@ def ensure_coordinator(
         for item in terminals.get("result", {}).get("terminals", [])
         if is_coordinator(item) and item.get("connected")
     ]
-    if len(existing) == 1:
-        return {"status": "running", "terminal": existing[0].get("handle")}
+    running = coordinator_running(config_path)
+    if running and not existing:
+        # A coordinator whose tab was just closed can take a moment to exit.
+        for _ in range(20):
+            time.sleep(0.5)
+            running = coordinator_running(config_path)
+            if not running:
+                break
+    if running:
+        terminal = existing[0].get("handle") if existing else None
+        return {"status": "running", "terminal": terminal}
     for item in existing:
         if item.get("handle"):
             orca_json(orca, "terminal", "close", "--terminal", item["handle"])

@@ -75,6 +75,28 @@ class OrcaPlatformTest(unittest.TestCase):
             else:
                 self.assertIn(platform.process_alive(process.pid), (False, None))
 
+    def test_lock_is_exclusive_and_freed_when_its_process_dies(self) -> None:
+        holder = (
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+            "import orca_platform; lock = orca_platform.try_lock(Path(sys.argv[2])); "
+            "print(lock is not None, flush=True); sys.stdin.read()"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "coordinator.lock"
+            argv = [sys.executable, "-c", holder, str(PLATFORM_PATH.parent), str(path)]
+            with subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as process:
+                assert process.stdout is not None
+                self.assertEqual(process.stdout.readline().strip(), "True")
+                self.assertIsNone(platform.try_lock(path))
+                process.kill()
+                process.wait(timeout=10)
+            lock = platform.try_lock(path)
+            self.assertIsNotNone(lock)
+            assert lock is not None
+            lock.close()
+
     def test_orca_target_sanitizes_env_without_mutating_it(self) -> None:
         target = platform.OrcaTarget("fixture-orca", "posix")
         base = {"ORCA_ENVIRONMENT": "test-env", "ORCA_PAIRING_CODE": "test-pair",

@@ -172,6 +172,48 @@ class IssueWatcherTests(unittest.TestCase):
             self.assertEqual(0, WATCHER.main())
         stdout.write.assert_any_call("\x1b]0;Issue Autopilot Coordinator\x07")
 
+    def test_run_exits_without_polling_when_another_coordinator_runs(self) -> None:
+        lock_name = WATCHER.orca_platform.COORDINATOR_LOCK_FILENAME
+        lock = WATCHER.orca_platform.try_lock(self.root / lock_name)
+        assert lock is not None
+        self.addCleanup(lock.close)
+        with (
+            mock.patch.object(
+                WATCHER.sys,
+                "argv",
+                ["issue_watcher.py", "run", "--config", str(self.root / "config.json")],
+            ),
+            mock.patch.object(WATCHER, "load_config", return_value=self.config()),
+            mock.patch.object(WATCHER, "runtime_workspace_error") as workspace,
+            mock.patch.object(WATCHER.time, "sleep"),
+            mock.patch("builtins.print") as output,
+        ):
+            self.assertEqual(0, WATCHER.main())
+        self.assertIn("already-running", output.call_args.args[0])
+        workspace.assert_not_called()
+
+    def test_run_holds_the_coordinator_lock_while_it_polls(self) -> None:
+        lock_path = self.root / WATCHER.orca_platform.COORDINATOR_LOCK_FILENAME
+        held: list[bool] = []
+
+        def paused(_config: dict[str, Any]) -> bool:
+            held.append(WATCHER.orca_platform.try_lock(lock_path) is None)
+            return False
+
+        with (
+            mock.patch.object(
+                WATCHER.sys,
+                "argv",
+                ["issue_watcher.py", "run", "--config", str(self.root / "config.json")],
+            ),
+            mock.patch.object(WATCHER, "load_config", return_value=self.config()),
+            mock.patch.object(WATCHER, "runtime_workspace_error", return_value=None),
+            mock.patch.object(WATCHER, "scheduler_enabled", side_effect=paused),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(0, WATCHER.main())
+        self.assertEqual([True], held)
+
     def test_run_exits_nonzero_when_scheduler_status_is_unavailable(self) -> None:
         config = self.config()
         config["schema_version"] = 3

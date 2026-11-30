@@ -5567,8 +5567,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>Trigger 依賴</h3>
         </div>
         <ul>
-          <li>Automation 每 3 分鐘只跑無模型 precheck；Coordinator 終端已連線就不開 Agent 回合</li>
-          <li>precheck 回報 needs-recovery 才讓 Agent 執行 ensure，重開 Coordinator 終端</li>
+          <li>Automation 每 3 分鐘只跑無模型 precheck；以 Coordinator 程序持有的鎖判斷是否存活</li>
+          <li>Coordinator 停止時，precheck 直接重開 Coordinator 終端，不開 Agent 回合</li>
           <li>Automation 記錄 created_on 主機；換一台機器執行會被拒絕</li>
           <li>Coordinator 每輪：poll → reconcile_workers → reconcile_pull_requests → work_available；停用時回報 scheduler-paused</li>
         </ul>
