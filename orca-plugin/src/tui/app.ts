@@ -4,7 +4,7 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
-import { findAutopilotConfigForRepo, hasWorkTypeContainers } from '../board-data'
+import { findAutopilotConfigForRepo, hasWorkTypeContainers, mergeWorkTypeEdits } from '../board-data'
 import {
   AGENT_EFFORTS,
   WORK_TYPES,
@@ -428,6 +428,7 @@ export class IssueBoardTui {
       ])),
       agentLaunch: Object.assign(Object.create(null), agentLaunch),
       workTypeLaunch,
+      loadedWorkTypeLaunch: config?.workTypeLaunch ?? {},
       modelInput: null,
       modelPicker: null,
       cursor: 0,
@@ -1276,18 +1277,16 @@ export class IssueBoardTui {
     const modal = this.state.modal
     if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
     const repoPath = this.state.snapshot?.repoPath || this.targetPath
-    // Without loaded overrides there is nothing to clear, so empty pages leave the installed value alone.
-    const loaded = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
-    const hasOverrides = Object.values(modal.workTypeLaunch).some((launches) => Object.keys(launches).length > 0)
     modal.saving = true
     this.render()
     try {
+      const current = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
       await this.saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
         agentLaunch: modal.agentLaunch,
-        workTypeLaunch: loaded || hasOverrides ? modal.workTypeLaunch : undefined
+        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current)
       })
       this.state.modal = { type: 'none' }
       this.render()

@@ -1367,6 +1367,49 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
     else assert.equal(sent, null)
   }
 
+  // Settings added elsewhere while the modal is open survive; only edited rows change.
+  const own = { pi: { model: 'openai/own' } }
+  const added = { codex: { model: 'gpt-added' } }
+  const write = (launch: unknown) => writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+    orca: { default_agent: 'pi', work_type_launch: launch },
+    repositories: [{ repo_path: repoPath }]
+  }))
+  const saveAfter = async (before: unknown, edit: () => void, after: unknown) => {
+    write(before)
+    internal.state.modal = { type: 'none' }
+    send('/agent\r')
+    edit()
+    write(after)
+    saved.length = 0
+    internal.state.errorNotice = null
+    send('\x13')
+    await new Promise((done) => setImmediate(done))
+    return (saved[0] as unknown[] | undefined)?.[1]
+  }
+  const empty = { 'pr-conflict': {}, 'issue-handoff': {}, 'local-dev': {}, 'branch-sync': {} }
+  const none = () => {}
+  assert.equal(await saveAfter(undefined, none, { 'local-dev': own }), null)
+  assert.equal(await saveAfter({ 'issue-repair': own }, none, { 'issue-repair': own, 'local-dev': own }), null)
+  assert.deepEqual(
+    await saveAfter(
+      { 'issue-repair': own },
+      () => { settings().workTypeLaunch['issue-repair'].pi = { model: 'openai/edited' } },
+      { 'issue-repair': { ...own, ...added }, 'local-dev': own }
+    ),
+    { ...empty, 'issue-repair': { pi: { model: 'openai/edited' }, ...added }, 'local-dev': own }
+  )
+  assert.deepEqual(
+    await saveAfter(
+      { 'issue-repair': own },
+      () => { delete settings().workTypeLaunch['issue-repair'].pi },
+      { 'issue-repair': { ...own, ...added } }
+    ),
+    { ...empty, 'issue-repair': added }
+  )
+  const addRow = () => { settings().workTypeLaunch['issue-repair'].pi = { model: 'openai/edited' } }
+  assert.equal(await saveAfter(undefined, addRow, { 'local-dev': null }), undefined)
+  assert.match(String(internal.state.errorNotice), /必须是对象/)
+
   // A linked worktree matches by slug; a malformed container must not open as empty and save as a clear.
   snapshot.repository = 'owner/agent-pages'
   for (const launch of [null, [], { 'issue-repair': null }, { 'issue-repair': [] }]) {
@@ -1723,6 +1766,7 @@ test('renderTui positions native cursor in reply modal and hides cursor in non-e
     workTypeLaunch: {
       'issue-repair': {}, 'pr-conflict': {}, 'issue-handoff': {}, 'local-dev': {}, 'branch-sync': {}
     },
+    loadedWorkTypeLaunch: {},
     modelInput: null,
     modelPicker: null,
     cursor: 0,

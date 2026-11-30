@@ -288,6 +288,30 @@ export function hasWorkTypeContainers(value: unknown): boolean {
   return value === undefined || (isRecord(value) && Object.values(value).every(isRecord))
 }
 
+// install replaces the whole field, so apply only the rows the editor changed to the value on disk now.
+export function mergeWorkTypeEdits(
+  loaded: WorkTypeLaunchConfig,
+  edited: Record<WorkType, AgentLaunchConfig>,
+  current: WorkTypeLaunchConfig | undefined
+): WorkTypeLaunchConfig | undefined {
+  if (!hasWorkTypeContainers(current)) throw new Error('work_type_launch 及各工作类型必须是对象')
+  let changed = false
+  const merged: WorkTypeLaunchConfig = {}
+  for (const type of Object.keys({ ...current, ...edited }) as WorkType[]) {
+    const rows: AgentLaunchConfig = Object.assign(Object.create(null), current?.[type])
+    for (const agent of Object.keys({ ...loaded[type], ...edited[type] })) {
+      const before = loaded[type]?.[agent]
+      const after = edited[type]?.[agent]
+      if (JSON.stringify(before) === JSON.stringify(after)) continue
+      changed = true
+      if (after) rows[agent] = after
+      else delete rows[agent]
+    }
+    merged[type] = rows
+  }
+  return changed ? merged : undefined
+}
+
 // Reads the repo config on every call: an override replaces the general setting as a whole.
 export function workTypeLaunchArgs(
   workType: WorkType,

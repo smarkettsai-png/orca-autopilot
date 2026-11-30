@@ -12,7 +12,8 @@ import {
   type NeedsYouItem,
   type PullRequestItem,
   type SubmitMode,
-  type WorkType
+  type WorkType,
+  type WorkTypeLaunchConfig
 } from '../protocol'
 import type { InlineAttachment } from './attachments'
 import { filterSlashCommands, isSlashMenuOpen, type SlashCommandDef } from './commands'
@@ -63,6 +64,7 @@ export type ModalState =
       agentIds: string[]
       agentLaunch: AgentLaunchConfig
       workTypeLaunch: Record<WorkType, AgentLaunchConfig>
+      loadedWorkTypeLaunch: WorkTypeLaunchConfig
       modelInput: { agent: string; text: string } | null
       modelPicker: { models: string[]; cursor: number } | null
       cursor: number
