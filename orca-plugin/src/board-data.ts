@@ -159,10 +159,6 @@ function installStateKey(repositoryId: string): string {
   return createHash('sha256').update(repositoryId).digest('hex').slice(0, 12)
 }
 
-export function getInstallConfigPath(repositoryId: string): string {
-  return join(getAutopilotStateRoot(), installStateKey(repositoryId), 'autopilot.json')
-}
-
 export function findAutopilotConfigForRepo(
   repoPath: string | null,
   repository: string | null,
@@ -281,6 +277,21 @@ export function findAutopilotConfigForRepo(
     }
   }
   return null
+}
+
+// install replaces whole fields, so a save needs the config it would replace, or proof there is none.
+export function requireInstallConfig(
+  repoPath: string,
+  repository: string | null,
+  repositoryId: string | null | undefined
+): AutopilotConfigInfo | null {
+  if (!repositoryId) throw new Error('无法通过 gh 确认当前仓库，未保存以免覆盖已有设置')
+  const current = findAutopilotConfigForRepo(repoPath, repository, undefined, repositoryId)
+  const installPath = join(getAutopilotStateRoot(), installStateKey(repositoryId), 'autopilot.json')
+  if (existsSync(installPath) && current?.configPath !== installPath) {
+    throw new Error(`无法读取现有设置，未保存以免覆盖：${installPath}`)
+  }
+  return current
 }
 
 // Mirrors validate_agent_launch in orca_platform.py, so a hand-edited config fails before a launch.

@@ -31,6 +31,7 @@ import {
   readLedgerIssues,
   readLocalDevLock,
   readPiModels,
+  requireInstallConfig,
   resolveGitRepository,
   resolveInstallRepositoryId,
   resolvePreferredAgent,
@@ -1602,7 +1603,7 @@ export async function runIssueAdminAction(
 
 export async function saveAgentConfig(params: {
   repoPath: string
-  repositoryId?: string
+  repositoryId?: string | null
   defaultAgent: string
   allowedAgents: string[]
   agentLaunch?: AgentLaunchConfig
@@ -1612,7 +1613,7 @@ export async function saveAgentConfig(params: {
   findExecutable?: Parameters<typeof resolvePythonCommand>[0]
 }): Promise<string> {
   const runner = params.runner ?? defaultRunner
-  const existing = findAutopilotConfigForRepo(params.repoPath, null)
+  const existing = requireInstallConfig(params.repoPath, null, params.repositoryId)
   const adminScript =
     findBundledAutopilotAdmin(resolvePluginRootFromTui()) ||
     (existing && existing.runtimeAdminPath)
@@ -1628,7 +1629,7 @@ export async function saveAgentConfig(params: {
   const args = buildAutopilotInstallArgs({
     adminScript,
     repoPath: params.repoPath,
-    repositoryId: params.repositoryId,
+    repositoryId: params.repositoryId ?? undefined,
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
     agentLaunch: params.agentLaunch,

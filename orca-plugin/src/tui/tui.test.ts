@@ -1543,10 +1543,10 @@ test('a linked worktree uses the config install writes when gh and origin resolv
     'local-dev': { pi: { model: 'openai/local', effort: 'medium' } },
     'branch-sync': { pi: { model: 'openai/sync', effort: 'low' } }
   }
-  const write = (dir: string, repository: string, orca: unknown) => {
+  const write = (dir: string, repository: string, orca: unknown, policy = {}) => {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'autopilot.json'), JSON.stringify({
-      orca, repositories: [{ repository, repo_path: join(sandboxRoot, 'fork-main-checkout') }]
+      orca, policy, repositories: [{ repository, repo_path: join(sandboxRoot, 'fork-main-checkout'), labels: ['custom'] }]
     }))
   }
   let repositoryId: string | null = 'R_upstream'
@@ -1646,6 +1646,8 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   // install resolves the repo again, so the save must tell it which one was checked.
   const checked = saved[0]
   assert.ok(checked)
+  // install resets every option it is not given, so they must come from the config it replaces.
+  write(installDir, 'owner/upstream', { default_agent: 'pi', work_type_launch: own }, { publication: 'never', worker_mode: 'lite' })
   let installArgs: string[] = []
   await saveAgentConfig({
     ...checked,
@@ -1655,7 +1657,9 @@ test('a linked worktree uses the config install writes when gh and origin resolv
       return commandResult('{}')
     }
   })
-  assert.equal(installArgs[installArgs.indexOf('--expect-repository-id') + 1], 'R_upstream')
+  for (const [flag, value] of [['--expect-repository-id', 'R_upstream'], ['--publication', 'never'], ['--label', 'custom'], ['--worker-mode', 'lite']]) {
+    assert.equal(installArgs[installArgs.indexOf(flag) + 1], value, flag)
+  }
   await assert.rejects(saveAgentConfig({
     ...checked,
     findExecutable: () => process.execPath,
@@ -1681,6 +1685,23 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   await internal.handleToggleWorkerMode('on')
   await internal.handleEnableAutopilot()
   assert.deepEqual(saved.map((params) => params.repositoryId), ['R_upstream', 'R_upstream'])
+
+  // Any save without an ID, or over a config the console cannot use, stops before install runs.
+  installArgs = []
+  const refused = (id: string | null) => saveAgentConfig({
+    ...checked,
+    repositoryId: id,
+    findExecutable: () => process.execPath,
+    runner: async (_cmd, args) => {
+      installArgs = args
+      return commandResult('{}')
+    }
+  })
+  await assert.rejects(refused(null), /无法通过 gh 确认/)
+  writeFileSync(join(installDir, 'autopilot.json'), JSON.stringify({ repositories: [] }))
+  await assert.rejects(refused('R_upstream'), /无法读取/)
+  assert.deepEqual(installArgs, [])
+  write(installDir, 'owner/upstream', { default_agent: 'pi', work_type_launch: own })
 
   // The installer retries a dropped connection, so one must not block a save it would complete.
   let attempts = 0

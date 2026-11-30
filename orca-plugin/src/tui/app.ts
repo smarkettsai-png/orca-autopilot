@@ -3,14 +3,13 @@
 // Features an always-ready bottom composer, slash command palette (/bug, /direct,
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
-import { existsSync } from 'node:fs'
 import { basename } from 'node:path'
 import {
   type CommandRunner,
   findAutopilotConfigForRepo,
-  getInstallConfigPath,
   hasWorkTypeContainers,
   mergeWorkTypeEdits,
+  requireInstallConfig,
   resolveInstallRepositoryId
 } from '../board-data'
 import {
@@ -1239,7 +1238,7 @@ export class IssueBoardTui {
     try {
       await this.saveAgentConfig({
         repoPath,
-        repositoryId: snap?.installRepositoryId ?? undefined,
+        repositoryId: snap?.installRepositoryId,
         defaultAgent: agent,
         allowedAgents,
         workerMode: nextMode
@@ -1267,7 +1266,7 @@ export class IssueBoardTui {
     try {
       await this.saveAgentConfig({
         repoPath,
-        repositoryId: snap?.installRepositoryId ?? undefined,
+        repositoryId: snap?.installRepositoryId,
         defaultAgent: agent,
         allowedAgents
       })
@@ -1306,19 +1305,9 @@ export class IssueBoardTui {
     modal.saving = true
     this.render()
     try {
-      // install replaces whole fields, so never save over a config the modal did not load.
+      // Never save over a config the modal did not load.
       const repositoryId = await this.resolveInstallRepositoryId(repoPath)
-      if (!repositoryId) throw new Error('无法通过 gh 确认当前仓库，未保存以免覆盖已有设置')
-      const current = findAutopilotConfigForRepo(
-        repoPath,
-        this.state.snapshot?.repository ?? null,
-        undefined,
-        repositoryId
-      )
-      const installPath = getInstallConfigPath(repositoryId)
-      if (existsSync(installPath) && current?.configPath !== installPath) {
-        throw new Error(`无法读取现有设置，未保存以免覆盖：${installPath}`)
-      }
+      const current = requireInstallConfig(repoPath, this.state.snapshot?.repository ?? null, repositoryId)
       if ((current?.configPath ?? null) !== modal.loadedConfigPath) {
         throw new Error('设置所属的仓库已变化，请刷新后重新打开 /agent')
       }
