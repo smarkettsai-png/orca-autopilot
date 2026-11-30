@@ -33,6 +33,7 @@ import {
   readPiModels,
   resolveGitRepository,
   resolvePreferredAgent,
+  workTypeLaunchArgs,
   type AutopilotConfigInfo,
   type CommandRunner
 } from '../board-data'
@@ -48,7 +49,8 @@ import type {
   NeedsYouItem,
   SavedAttachment,
   SubmitMode,
-  WorkerMode
+  WorkerMode,
+  WorkTypeLaunchConfig
 } from '../protocol'
 
 const HANDOFF_BOOT_GRACE_MS = 25_000
@@ -1317,6 +1319,7 @@ export async function submitIssueFromTui(params: {
 
   if (params.mode === 'local') {
     const agent = await resolvePreferredAgent(params.defaultAgent, runner)
+    const modelArgs = workTypeLaunchArgs('local-dev', agent, params.repoPath, params.repository)
     const branchRes = await runner('git', ['-C', params.repoPath, 'branch', '--show-current'], {
       timeoutMs: 5_000
     })
@@ -1368,6 +1371,7 @@ export async function submitIssueFromTui(params: {
         'launch',
         '--agent',
         agent,
+        ...modelArgs,
         '--worktree',
         `path:${params.repoPath}`,
         '--surface',
@@ -1477,6 +1481,7 @@ export async function submitIssueFromTui(params: {
       'launch',
       '--agent',
       agent,
+      ...workTypeLaunchArgs('issue-handoff', agent, params.repoPath, params.repository),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',
@@ -1594,6 +1599,7 @@ export async function saveAgentConfig(params: {
   defaultAgent: string
   allowedAgents: string[]
   agentLaunch?: AgentLaunchConfig
+  workTypeLaunch?: WorkTypeLaunchConfig
   workerMode?: WorkerMode | null
   runner?: CommandRunner
 }): Promise<string> {
@@ -1617,6 +1623,7 @@ export async function saveAgentConfig(params: {
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
     agentLaunch: params.agentLaunch,
+    workTypeLaunch: params.workTypeLaunch,
     workerMode: params.workerMode,
     existing
   })
@@ -1656,6 +1663,7 @@ export async function syncDivergedBranchFromTui(params: {
   repoPath: string
   syncBranch: BranchSyncStatus
   defaultAgent: string | null
+  repository?: string | null
   runner?: CommandRunner
 }): Promise<{ mode: 'auto-rebase' | 'agent-launched'; message: string }> {
   const runner = params.runner ?? defaultRunner
@@ -1698,6 +1706,7 @@ export async function syncDivergedBranchFromTui(params: {
       'launch',
       '--agent',
       agent,
+      ...workTypeLaunchArgs('branch-sync', agent, params.repoPath, params.repository ?? null),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',

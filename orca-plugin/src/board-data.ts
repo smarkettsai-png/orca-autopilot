@@ -32,8 +32,11 @@ import type {
   NeedsYouItem,
   PullRequestCheckState,
   PullRequestItem,
-  SavedAttachment
+  SavedAttachment,
+  WorkType,
+  WorkTypeLaunchConfig
 } from './protocol'
+import { AGENT_EFFORTS, WORK_TYPES } from './protocol'
 
 const execFileAsync = promisify(execFile)
 
@@ -77,6 +80,7 @@ export type AutopilotConfigInfo = {
   defaultAgent: string | null
   allowedAgents: string[]
   agentLaunch?: AgentLaunchConfig
+  workTypeLaunch?: WorkTypeLaunchConfig
   label: string | null
   maxConcurrentWorkers: number | null
   maxAttempts: number | null
@@ -171,6 +175,7 @@ export function findAutopilotConfigForRepo(
           default_agent?: string
           allowed_agents?: string[]
           agent_launch?: AgentLaunchConfig
+          work_type_launch?: WorkTypeLaunchConfig
         }
         scheduler?: { backend?: string; automation_id?: string }
         repositories?: Array<{ repository?: string; repo_path?: string; labels?: string[] }>
@@ -217,6 +222,7 @@ export function findAutopilotConfigForRepo(
           defaultAgent,
           allowedAgents,
           agentLaunch: raw.orca?.agent_launch ?? {},
+          workTypeLaunch: raw.orca?.work_type_launch,
           label: entry.labels?.[0]?.trim() || null,
           maxConcurrentWorkers:
             typeof raw.max_concurrent_workers === 'number' ? raw.max_concurrent_workers : null,
@@ -244,6 +250,53 @@ export function findAutopilotConfigForRepo(
     }
   }
   return null
+}
+
+// Mirrors validate_agent_launch in orca_platform.py, so a hand-edited config fails before a launch.
+function assertAgentLaunch(value: unknown, name: string): void {
+  if (!isRecord(value)) throw new Error(`${name} 必须是对象`)
+  for (const [agent, launch] of Object.entries(value)) {
+    const field = `${name}.${agent}`
+    if (!agent.trim() || !isRecord(launch)) throw new Error(`${field} 无效`)
+    const { model, effort } = launch
+    if (typeof model !== 'string' || !model.trim()) throw new Error(`${field} 缺少模型`)
+    if (agent === 'pi' && !/^[^/\s\p{Cc}]+(\/[^/\s\p{Cc}]+)+$/u.test(model)) {
+      throw new Error(`${field}.model 必须使用 provider/id 格式`)
+    }
+    if (effort === undefined) continue
+    if (typeof effort !== 'string' || !effort.trim() || (agent === 'pi' && !AGENT_EFFORTS.includes(effort))) {
+      throw new Error(`${field}.effort 无效`)
+    }
+  }
+}
+
+function assertWorkTypeLaunch(value: unknown): void {
+  if (!isRecord(value)) throw new Error('work_type_launch 必须是对象')
+  for (const [type, launches] of Object.entries(value)) {
+    if (!WORK_TYPES.some((known) => known === type)) {
+      throw new Error(`work_type_launch 含未知的工作类型：${type}`)
+    }
+    assertAgentLaunch(launches, `work_type_launch.${type}`)
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Reads the repo config on every call: an override replaces the general setting as a whole.
+export function workTypeLaunchArgs(
+  workType: WorkType,
+  agent: string,
+  repoPath: string,
+  repository: string | null
+): string[] {
+  const config = findAutopilotConfigForRepo(repoPath, repository)
+  if (config?.workTypeLaunch !== undefined) assertWorkTypeLaunch(config.workTypeLaunch)
+  assertAgentLaunch(config?.agentLaunch ?? {}, 'agent_launch')
+  const launch = config?.workTypeLaunch?.[workType]?.[agent] ?? config?.agentLaunch?.[agent]
+  if (!launch) return []
+  return ['--model', launch.model, ...(launch.effort ? ['--effort', launch.effort] : [])]
 }
 
 export function findBundledAutopilotAdmin(pluginDir: string): string | null {
@@ -369,6 +422,7 @@ export function buildAutopilotInstallArgs(params: {
   defaultAgent: string
   allowedAgents?: string[]
   agentLaunch?: AgentLaunchConfig
+  workTypeLaunch?: WorkTypeLaunchConfig
   workerMode?: 'standard' | 'lite' | null
   existing?: AutopilotConfigInfo | null
 }): string[] {
@@ -386,11 +440,23 @@ export function buildAutopilotInstallArgs(params: {
     args.push('--allow-agent', agentId)
   }
   if (params.agentLaunch) {
+    assertAgentLaunch(params.agentLaunch, 'agent_launch')
     const entries = Object.entries(params.agentLaunch)
     if (entries.length === 0) args.push('--clear-agent-launch')
     for (const [agent, { model, effort }] of entries) {
       args.push('--agent-model', `${agent}=${model}`)
       if (effort) args.push('--agent-effort', `${agent}=${effort}`)
+    }
+  }
+  if (params.workTypeLaunch) {
+    assertWorkTypeLaunch(params.workTypeLaunch)
+    const entries = Object.entries(params.workTypeLaunch).flatMap(([workType, launches]) =>
+      Object.entries(launches).map(([agent, launch]) => ({ target: `${workType}:${agent}`, ...launch }))
+    )
+    if (entries.length === 0) args.push('--clear-work-type-launch')
+    for (const { target, model, effort } of entries) {
+      args.push('--work-type-model', `${target}=${model}`)
+      if (effort) args.push('--work-type-effort', `${target}=${effort}`)
     }
   }
 

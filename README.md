@@ -144,7 +144,7 @@ orca-autopilot update
 | `/bug` `/feature` `/polish` | 切换类型或直接附带描述提单 |
 | `/handoff` `/direct` `/local` | 切换「Skill 规范提单」「快速直提」与「本地直改（自动防分叉）」 |
 | `/lite` | 切换后台单会话轻量模式省 Token（`/lite on\|off`） |
-| `/agent` | 設定預設執行 Agent 與允許的 `agent:<id>` 覆寫。按 `M` 從 Pi 設定選擇 `provider/id` 模型。找不到有效的 Pi 設定或選取其他 Agent 時可直接輸入。按 `E` 切換 Effort，按 `Ctrl+S` 儲存。選用 Pi 時，修復任務與控制台啟動（本地直改、Skill 提單、分支同步）的初始指示會要求 Pi 先套用 `/skill:dynamic-work-flow-guide` 再動作；其他 Agent 的 prompt 不變。 |
+| `/agent` | 設定預設執行 Agent 與允許的 `agent:<id>` 覆寫。按 `M` 從 Pi 設定選擇 `provider/id` 模型。找不到有效的 Pi 設定或選取其他 Agent 時可直接輸入。按 `E` 切換 Effort，按 `Ctrl+S` 儲存全部頁面。按 `Tab` 切換「通用」與 5 種工作類型（Issue 修復、PR 衝突解決、Issue 撰寫、本地直改、分支同步）。工作類型頁的專屬設定會整組取代通用設定；選空白模型即恢復繼承。預設 Agent 與允許清單只能在「通用」頁修改。Issue 撰寫、本地直改與分支同步也會套用既有的通用設定。以不支援此功能的舊版重新安裝會丟失專屬設定。選用 Pi 時，修復任務與控制台啟動（本地直改、Skill 提單、分支同步）的初始指示會要求 Pi 先套用 `/skill:dynamic-work-flow-guide` 再動作；其他 Agent 的 prompt 不變。 |
 | `/autopilot` `/stop` | 开启或暂停当前仓库的自动处理循环 |
 | `/title` | 自定义当前终端标签名称（`/title 新名称`，留空恢复默认 `Autopilot`；启动时也支持 `--title`） |
 | `/issues` `/prs` `/refresh` `/quit` | 切换视图、手动刷新、退出控制台 |
@@ -385,7 +385,7 @@ Launch `orca-autopilot`, type your request in the bottom composer, and press `En
 | `/bug` `/feature` `/polish` | Switch kind or submit directly with description |
 | `/handoff` `/direct` `/local` | Switch structured Skill handoff, fast direct Issue, or local direct-on-branch dev |
 | `/lite` | Toggle single-session lite worker mode to save tokens (`/lite on\|off`) |
-| `/agent` | Configure the default execution agent and allowed `agent:<id>` overrides. Press `M` to pick a `provider/id` model from Pi settings, or enter a model directly for other agents or when Pi settings are unavailable. Press `E` to cycle effort and `Ctrl+S` to save. When Pi is selected, repair tasks and console launches (local edit, Skill handoff, branch sync) tell Pi to apply `/skill:dynamic-work-flow-guide` before any task action; other agents keep their prompts unchanged. |
+| `/agent` | Configure the default execution agent and allowed `agent:<id>` overrides. Press `M` to pick a `provider/id` model from Pi settings, or enter a model directly for other agents or when Pi settings are unavailable. Press `E` to cycle effort and `Ctrl+S` to save all pages. Press `Tab` to switch between the general page and five work types: Issue repair, PR conflict resolution, Issue writing, local edit, and branch sync. An override on a work type page replaces the general setting as a whole; pick the blank model to inherit again. You can change the default agent and the allowlist only on the general page. Issue writing, local edit, and branch sync now use existing general settings too. Reinstalling with an older version that lacks this feature drops the overrides. When Pi is selected, repair tasks and console launches (local edit, Skill handoff, branch sync) tell Pi to apply `/skill:dynamic-work-flow-guide` before any task action; other agents keep their prompts unchanged. |
 | `/autopilot` `/stop` | Start or pause the repository's autopilot loop |
 | `/title` | Customize the terminal tab title (`/title New Name`, empty to restore `Autopilot`; also supports `--title` on launch) |
 | `/issues` `/prs` `/refresh` `/quit` | Switch views, refresh data, or exit the console |

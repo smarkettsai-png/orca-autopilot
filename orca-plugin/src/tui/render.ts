@@ -2,15 +2,17 @@
 // Every interactive element registers a HitBox so mouse clicks and keyboard
 // navigation share the exact same action dispatch path.
 
-import type {
-  AgentLaunchConfig,
-  BoardSnapshot,
-  CompletedItem,
-  InProgressItem,
-  IssueKind,
-  NeedsYouItem,
-  PullRequestItem,
-  SubmitMode
+import {
+  WORK_TYPES,
+  type AgentLaunchConfig,
+  type BoardSnapshot,
+  type CompletedItem,
+  type InProgressItem,
+  type IssueKind,
+  type NeedsYouItem,
+  type PullRequestItem,
+  type SubmitMode,
+  type WorkType
 } from '../protocol'
 import type { InlineAttachment } from './attachments'
 import { filterSlashCommands, isSlashMenuOpen, type SlashCommandDef } from './commands'
@@ -39,14 +41,28 @@ export type ComposerState = {
   slashIndex: number
 }
 
+export type SettingsPage = 'general' | WorkType
+export const SETTINGS_PAGES: readonly SettingsPage[] = ['general', ...WORK_TYPES]
+
+const SETTINGS_PAGE_LABELS: Record<SettingsPage, string> = {
+  general: '通用',
+  'issue-repair': 'Issue 修复',
+  'pr-conflict': 'PR 冲突解决',
+  'issue-handoff': 'Issue 撰写',
+  'local-dev': '本地直改',
+  'branch-sync': '分支同步'
+}
+
 export type ModalState =
   | { type: 'none' }
   | {
       type: 'settings'
+      page: SettingsPage
       defaultAgent: string
       allowedAgents: string[]
       agentIds: string[]
       agentLaunch: AgentLaunchConfig
+      workTypeLaunch: Record<WorkType, AgentLaunchConfig>
       modelInput: { agent: string; text: string } | null
       modelPicker: { models: string[]; cursor: number } | null
       cursor: number
@@ -844,7 +860,9 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   const modal = state.modal
   if (modal.type === 'none') return
 
-  const mw = Math.min(Math.max(48, Math.floor(width * 0.72)), width - 4)
+  // Settings rows end with the model, so an 80-column terminal needs the extra width.
+  const minWidth = modal.type === 'settings' ? 76 : 48
+  const mw = Math.min(Math.max(minWidth, Math.floor(width * 0.72)), width - 4)
   const mh =
     modal.type === 'settings'
       ? Math.min(15, height - 4)
@@ -873,6 +891,7 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
   const iw = mw - 4
 
   if (modal.type === 'settings') {
+    const general = modal.page === 'general'
     if (modal.modelInput) {
       const { agent, text } = modal.modelInput
       const example = agent === 'pi' ? '（provider/id）' : ''
@@ -896,7 +915,13 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       buf.writeText(ix, my + 2, 'Pi 模型', PALETTE.bright, iw)
       buf.writeText(ix, my + 3, '↑↓ 选择 · Enter 确认 · Esc 返回', PALETTE.dim, iw)
     } else {
-      buf.writeText(ix, my + 2, '↑↓ 选择 · Enter 设为默认 · Space 切换允许', PALETTE.dim, iw)
+      const pageNumber = `${SETTINGS_PAGES.indexOf(modal.page) + 1}/${SETTINGS_PAGES.length}`
+      const pageTitle = `${SETTINGS_PAGE_LABELS[modal.page]} (${pageNumber}) · Tab 切换页面`
+      buf.writeText(ix, my + 1, pageTitle, PALETTE.bright, iw)
+      const pageHint = general
+        ? '↑↓ 选择 · Enter 设为默认 · Space 切换允许'
+        : '↑↓ 选择 · 选空白模型即恢复继承'
+      buf.writeText(ix, my + 2, pageHint, PALETTE.dim, iw)
       const modelAction = ids[cursor] === 'pi' && state.snapshot?.piModels ? '选择' : '编辑'
       buf.writeText(ix, my + 3, `M ${modelAction}模型 · E 切换 Effort · Ctrl+S 保存`, PALETTE.dim, iw)
     }
@@ -911,13 +936,16 @@ function renderModal(buf: ScreenBuffer, state: TuiState, width: number, height: 
       let cx = ix
       cx += buf.writeText(cx, rowY, prefix, isCur ? PALETTE.accentBold : PALETTE.dim)
       if (picker) {
-        buf.writeText(cx, rowY, id || '預設 / default', st, iw - (cx - ix))
+        const blank = general ? '預設 / default' : '继承 / inherit'
+        buf.writeText(cx, rowY, id || blank, st, iw - (cx - ix))
         continue
       }
       const isDef = id === modal.defaultAgent
       const isAllowed = modal.allowedAgents.includes(id)
-      const launch = modal.agentLaunch[id]
-      const status = `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]`
+      const override = modal.page === 'general' ? undefined : modal.workTypeLaunch[modal.page][id]
+      const launch = override ?? modal.agentLaunch[id]
+      const source = override ? '专属' : '继承'
+      const status = general ? `${isDef ? '★ 默认' : '  可选'}  [${isAllowed ? 'x' : ' '}]` : source
       const effort = launch?.effort ?? '默认'
       const model = launch?.model ?? '默认'
       const line = `${status}  ${id}  Effort: ${effort}  模型: ${model}`

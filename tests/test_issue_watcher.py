@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 from support import FakeOrca, load_script
@@ -757,6 +757,139 @@ class IssueWatcherTests(unittest.TestCase):
         self.assert_worker_start_launch_args(
             "pi", ["--model", "openai/gpt-5"], {"model": "openai/gpt-5"}
         )
+
+    def test_dispatch_resolves_override_then_general_then_agent_default(self) -> None:
+        general = {"pi": {"model": "openai/general", "effort": "low"}}
+        overrides = {
+            "issue-repair": {"pi": {"model": "openai/repair", "effort": "high"}},
+            "pr-conflict": {"pi": {"model": "openai/conflict"}},
+        }
+        general_args = ["--model", "openai/general", "--effort", "low"]
+        repair_args = ["--model", "openai/repair", "--effort", "high"]
+        conflict_args = ["--model", "openai/conflict"]
+        cases = (
+            (general, overrides, repair_args, conflict_args),
+            ({}, overrides, repair_args, conflict_args),
+            (
+                general,
+                {"issue-repair": {"pi": {"model": "openai/repair"}}},
+                ["--model", "openai/repair"],
+                general_args,
+            ),
+            (general, {}, general_args, general_args),
+            (general, {"pr-conflict": {"codex": {"model": "x"}}}, *[general_args] * 2),
+            (general, None, general_args, general_args),
+            ({}, {}, [], []),
+        )
+        for number, (launch, work_types, repair, conflict) in enumerate(cases):
+            for is_conflict, mode, retry in itertools.product(
+                (False, True), ("standard", "lite"), (False, True)
+            ):
+                if is_conflict and not retry:
+                    continue  # A conflict attempt always follows an earlier attempt.
+                with self.subTest(
+                    case=number, conflict=is_conflict, mode=mode, retry=retry
+                ):
+                    argvs, result, _ = self.dispatch_worker_start(
+                        launch, work_types, conflict=is_conflict, mode=mode, retry=retry
+                    )
+                    self.assertEqual("running", result["status"])
+                    self.assertEqual(1, len(argvs))
+                    expected = conflict if is_conflict else repair
+                    self.assertEqual(
+                        ["--timeout-ms", "60000", *expected],
+                        argvs[0][argvs[0].index("--timeout-ms") :],
+                    )
+
+    def test_dispatch_model_failure_is_reported_without_another_model(self) -> None:
+        failure = WATCHER.OrcaCommandError("unknown model openai/repair", {})
+        launch = {"pi": {"model": "openai/repair"}}
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                argvs, result, ledger = self.dispatch_worker_start(
+                    {"pi": {"model": "openai/general"}},
+                    {"issue-repair": launch, "pr-conflict": launch},
+                    conflict=conflict,
+                    failure=failure,
+                )
+                self.assertNotEqual("running", result["status"])
+                self.assertEqual(1, len(argvs))
+                self.assertIn("openai/repair", argvs[0])
+                attempt = ledger.snapshot()["issues"][0]["attempt_history"][0]
+                self.assertIn("unknown model openai/repair", attempt["summary"])
+
+    def dispatch_worker_start(
+        self,
+        launch: dict[str, Any],
+        work_types: dict[str, Any] | None,
+        *,
+        conflict: bool = False,
+        mode: str = "standard",
+        retry: bool = False,
+        failure: Exception | None = None,
+    ) -> tuple[list[list[str]], dict[str, Any], WATCHER.Ledger]:
+        """Dispatch one Issue and return worker-start argv, result, and ledger."""
+        config = self.config()
+        config["orca"]["allowed_agents"].append("pi")
+        config["orca"]["default_agent"] = "pi"
+        config["orca"]["agent_launch"] = launch
+        if work_types is not None:
+            config["orca"]["work_type_launch"] = work_types
+        config.setdefault("policy", {})["worker_mode"] = mode
+        ledger = WATCHER.Ledger(
+            self.root / f"launch-{uuid.uuid4()}.db", lease_seconds=20, max_attempts=2
+        )
+        self.addCleanup(ledger.close)
+        issue = self.issue()
+        ledger.enqueue(issue)
+        claimed = ledger.claim_next()
+        assert claimed is not None
+        if retry:
+            ledger.finish(claimed["node_id"], 1, "failed", summary="first try")
+            ledger.enqueue(issue)
+            claimed = ledger.claim_next()
+            assert claimed is not None
+            self.assertEqual(2, claimed["attempt_number"])
+        worktree = self.root / "issue-1"
+        argvs: list[list[str]] = []
+
+        def fake_orca(_config: Any, *args: str) -> dict[str, Any]:
+            if args[:2] != ("orchestration", "worker-start"):
+                return {"ok": True, "result": {}}
+            argvs.append(list(args))
+            if failure is not None:
+                raise failure
+            return {
+                "ok": True,
+                "result": {
+                    "dispatch": {"id": "dispatch-1"},
+                    "worktree": {
+                        "id": f"repo::{worktree}",
+                        "path": str(worktree),
+                        "branch": "refs/heads/issue-1",
+                    },
+                },
+            }
+
+        context = {"pr_number": 7, "pr_url": "https://github.com/o/r/pull/7"}
+        eligible = dict(issue, author={"login": "owner"}, labels=[])
+        with (
+            mock.patch.object(WATCHER, "github_login", return_value="owner"),
+            mock.patch.object(WATCHER, "list_issues", return_value=[eligible]),
+            mock.patch.object(WATCHER, "create_orca_task", return_value="task-1"),
+            mock.patch.object(
+                WATCHER, "preferred_worktree_base_branch", return_value=None
+            ),
+            mock.patch.object(WATCHER, "command"),
+            mock.patch.object(
+                ledger,
+                "conflict_context_for_attempt",
+                return_value=context if conflict else None,
+            ),
+            mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca),
+        ):
+            result = WATCHER.dispatch_one(config, ledger, "run-1", claimed)
+        return argvs, result, ledger
 
     def assert_worker_start_launch_args(
         self, agent: str, expected: list[str], launch: dict[str, str] | None = None
@@ -1533,6 +1666,44 @@ class IssueWatcherTests(unittest.TestCase):
         for launch, message in invalid:
             with self.subTest(launch=launch):
                 config["orca"]["agent_launch"] = launch
+                path.write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaisesRegex(WATCHER.WatcherError, message):
+                    WATCHER.load_config(path)
+
+    def test_load_config_validates_work_type_launch(self) -> None:
+        config = self.config()
+        config["state_db"] = str(self.db)
+        config["repositories"][0]["repo_path"] = str(self.repo)
+        path = self.root / "config.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertNotIn("work_type_launch", WATCHER.load_config(path)["orca"])
+        launch = {"pi": {"model": "provider/model", "effort": "off"}}
+        work_types = (
+            "issue-repair", "pr-conflict", "issue-handoff", "local-dev", "branch-sync",
+        )
+        valid: list[Any] = [{}, {"issue-repair": {}}, dict.fromkeys(work_types, launch)]
+        for value in valid:
+            with self.subTest(value=value):
+                config["orca"]["work_type_launch"] = value
+                path.write_text(json.dumps(config), encoding="utf-8")
+                loaded = WATCHER.load_config(path)
+                self.assertEqual(value, loaded["orca"]["work_type_launch"])
+
+        prefix = r"orca\.work_type_launch"
+        invalid: list[tuple[Any, str]] = [
+            ([], f"{prefix} must be an object"),
+            ({"review": launch}, f"{prefix}.review is unknown"),
+            ({"local-dev": []}, f"{prefix}.local-dev must be an object"),
+            ({"local-dev": {"pi": {"effort": "low"}}}, "pi.model must be a non-empty"),
+            ({"local-dev": {"pi": {"model": "m"}}}, "pi.model must use provider/id"),
+            (
+                {"local-dev": {"pi": {"model": "p/m", "effort": "extra"}}},
+                f"{prefix}.local-dev.pi.effort must be one of",
+            ),
+        ]
+        for value, message in invalid:
+            with self.subTest(value=value):
+                config["orca"]["work_type_launch"] = value
                 path.write_text(json.dumps(config), encoding="utf-8")
                 with self.assertRaisesRegex(WATCHER.WatcherError, message):
                     WATCHER.load_config(path)

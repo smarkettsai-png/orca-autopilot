@@ -1141,6 +1141,7 @@ def install(
     load: bool = True,
     *,
     agent_launch: dict[str, dict[str, str]] | None = None,
+    work_type_launch: dict[str, dict[str, dict[str, str]]] | None = None,
     max_concurrent_workers: int = 3,
     max_attempts: int = 2,
     worker_timeout_seconds: int = 2700,
@@ -1181,10 +1182,17 @@ def install(
         worker_mode=worker_mode,
     )
     if agent_launch is not None:
-        orca_platform.validate_agent_launch(agent_launch)
         config["orca"]["agent_launch"] = agent_launch
     elif "agent_launch" in previous_config.get("orca", {}):
         config["orca"]["agent_launch"] = previous_config["orca"]["agent_launch"]
+    previous_orca = previous_config.get("orca", {})
+    if work_type_launch is not None:
+        config["orca"]["work_type_launch"] = work_type_launch
+    elif "work_type_launch" in previous_orca:
+        config["orca"]["work_type_launch"] = previous_orca["work_type_launch"]
+    # Retained settings may be hand-edited, so validate both sources.
+    orca_platform.validate_agent_launch(config["orca"].get("agent_launch", {}))
+    orca_platform.validate_work_type_launch(config["orca"].get("work_type_launch", {}))
     if "pre_merge" in previous_config:
         config["pre_merge"] = previous_config["pre_merge"]
     config["policy"]["required_checks"] = previous_config.get("policy", {}).get(
@@ -1503,19 +1511,42 @@ def selector_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def parse_agent_launch(
-    models: list[str], efforts: list[str], clear: bool
+    models: list[str],
+    efforts: list[str],
+    clear: bool,
+    prefix: str = "agent",
+    target: str = "AGENT",
 ) -> dict[str, dict[str, str]] | None:
     if not (models or efforts or clear):
         return None
     if clear and (models or efforts):
-        raise AdminError("--clear-agent-launch cannot be combined with model or effort")
+        raise AdminError(
+            f"--clear-{prefix}-launch cannot be combined with model or effort"
+        )
     launch: dict[str, dict[str, str]] = {}
     for field, entries in (("model", models), ("effort", efforts)):
         for entry in entries:
             agent, separator, value = entry.partition("=")
             if not separator or not agent.strip() or not value.strip():
-                raise AdminError(f"--agent-{field} requires AGENT=VALUE")
+                raise AdminError(f"--{prefix}-{field} requires {target}=VALUE")
             launch.setdefault(agent.strip(), {})[field] = value.strip()
+    return launch
+
+
+def parse_work_type_launch(
+    models: list[str], efforts: list[str], clear: bool
+) -> dict[str, dict[str, dict[str, str]]] | None:
+    flat = parse_agent_launch(models, efforts, clear, "work-type", "TYPE:AGENT")
+    if flat is None:
+        return None
+    launch: dict[str, dict[str, dict[str, str]]] = {}
+    for target, values in flat.items():
+        work_type, _, agent = (part.strip() for part in target.partition(":"))
+        if not work_type or not agent:
+            raise AdminError(
+                "--work-type-model and --work-type-effort require TYPE:AGENT=VALUE"
+            )
+        launch.setdefault(work_type, {}).setdefault(agent, {}).update(values)
     return launch
 
 
@@ -1541,6 +1572,13 @@ def parser() -> argparse.ArgumentParser:
         "--agent-effort", action="append", default=[], metavar="AGENT=LEVEL"
     )
     install_parser.add_argument("--clear-agent-launch", action="store_true")
+    install_parser.add_argument(
+        "--work-type-model", action="append", default=[], metavar="TYPE:AGENT=MODEL"
+    )
+    install_parser.add_argument(
+        "--work-type-effort", action="append", default=[], metavar="TYPE:AGENT=LEVEL"
+    )
+    install_parser.add_argument("--clear-work-type-launch", action="store_true")
     install_parser.add_argument(
         "--max-concurrent",
         type=int,
@@ -1648,6 +1686,11 @@ def main() -> int:
                 not (args.disabled or args.no_load),
                 agent_launch=parse_agent_launch(
                     args.agent_model, args.agent_effort, args.clear_agent_launch
+                ),
+                work_type_launch=parse_work_type_launch(
+                    args.work_type_model,
+                    args.work_type_effort,
+                    args.clear_work_type_launch,
                 ),
                 max_concurrent_workers=args.max_concurrent,
                 max_attempts=args.max_attempts,
