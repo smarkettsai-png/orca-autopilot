@@ -1341,6 +1341,20 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
   assert.equal(settings().page, 'general')
   assert.equal(settings().defaultAgent, 'codex')
   assert.deepEqual(settings().allowedAgents, ['pi', 'codex'])
+
+  // A linked worktree matches by slug; a malformed container must not open as empty and save as a clear.
+  snapshot.repository = 'owner/agent-pages'
+  for (const launch of [null, [], { 'issue-repair': null }, { 'issue-repair': [] }]) {
+    writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+      orca: { default_agent: 'pi', work_type_launch: launch },
+      repositories: [{ repository: 'owner/agent-pages', repo_path: join(sandboxRoot, 'main-checkout') }]
+    }))
+    internal.state.modal = { type: 'none' }
+    internal.state.errorNotice = null
+    send('/agent\r')
+    assert.equal(internal.state.modal.type, 'none')
+    assert.match(String(internal.state.errorNotice), /必须是对象/)
+  }
 })
 
 test('console launches read work-type, general, then agent-default settings on every launch', async () => {

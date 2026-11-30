@@ -526,18 +526,6 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
       }).slice(6),
       ['--work-type-model', 'branch-sync:pi=openai/sync']
     )
-    // The editor rebuilds every page, so a malformed saved container must not turn into a clear.
-    for (const saved of [null, [], { 'issue-repair': null }, { 'issue-repair': [] }]) {
-      assert.ok(found)
-      assert.throws(
-        () => buildAutopilotInstallArgs({
-          ...settings,
-          workTypeLaunch: { 'issue-repair': {} },
-          existing: { ...found, workTypeLaunch: saved as unknown as WorkTypeLaunchConfig }
-        }),
-        /必须是对象/
-      )
-    }
     for (const launch of [{ codex: { effort: 'high' } }, { pi: { model: 'openai/gpt-5', effort: '' } }]) {
       assert.throws(
         () => buildAutopilotInstallArgs({ ...settings, agentLaunch: launch as unknown as AgentLaunchConfig }),

@@ -284,6 +284,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+export function hasWorkTypeContainers(value: unknown): boolean {
+  return value === undefined || (isRecord(value) && Object.values(value).every(isRecord))
+}
+
 // Reads the repo config on every call: an override replaces the general setting as a whole.
 export function workTypeLaunchArgs(
   workType: WorkType,
@@ -450,11 +454,6 @@ export function buildAutopilotInstallArgs(params: {
   }
   if (params.workTypeLaunch) {
     assertWorkTypeLaunch(params.workTypeLaunch)
-    // The editor rebuilds every page, so a malformed saved container would otherwise become a clear.
-    const saved: unknown = existing?.workTypeLaunch
-    if (saved !== undefined && (!isRecord(saved) || !Object.values(saved).every(isRecord))) {
-      throw new Error('work_type_launch 及各工作类型必须是对象')
-    }
     const entries = Object.entries(params.workTypeLaunch).flatMap(([workType, launches]) =>
       Object.entries(launches).map(([agent, launch]) => ({ ...launch, target: `${workType}:${agent}` }))
     )

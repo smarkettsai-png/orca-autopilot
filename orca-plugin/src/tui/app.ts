@@ -4,7 +4,7 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
-import { findAutopilotConfigForRepo } from '../board-data'
+import { findAutopilotConfigForRepo, hasWorkTypeContainers } from '../board-data'
 import {
   AGENT_EFFORTS,
   WORK_TYPES,
@@ -397,6 +397,11 @@ export class IssueBoardTui {
   private openSettingsModal() {
     const snap = this.state.snapshot
     const config = findAutopilotConfigForRepo(snap?.repoPath || this.targetPath, snap?.repository ?? null)
+    // The pages are rebuilt below, so a malformed container would open as empty and save as a clear.
+    if (!hasWorkTypeContainers(config?.workTypeLaunch)) {
+      this.showError('work_type_launch 及各工作类型必须是对象')
+      return
+    }
     const def = config?.defaultAgent || snap?.defaultAgent || snap?.preferredAgent || 'codex'
     const allowed = Array.from(new Set([def, ...(config?.allowedAgents ?? snap?.allowedAgents ?? [])]))
     const agentLaunch = config?.agentLaunch ?? {}
