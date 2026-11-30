@@ -297,7 +297,7 @@ export function mergeWorkTypeEdits(
   if (!hasWorkTypeContainers(current)) throw new Error('work_type_launch 及各工作类型必须是对象')
   let changed = false
   const merged: WorkTypeLaunchConfig = Object.create(null)
-  for (const type of Object.keys({ ...current, ...edited }) as WorkType[]) {
+  for (const type of new Set([...WORK_TYPES, ...Object.keys(current ?? {}) as WorkType[]])) {
     const rows: AgentLaunchConfig = Object.assign(Object.create(null), current?.[type])
     for (const agent of Object.keys({ ...loaded[type], ...edited[type] })) {
       const before = loaded[type]?.[agent]

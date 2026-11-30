@@ -1410,6 +1410,12 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
   // Even a __proto__ type must reach the save, which rejects unknown types.
   const proto: unknown = JSON.parse('{"__proto__":{}}')
   assert.ok(Object.keys(await saveAfter(proto, addRow, proto) as object).includes('__proto__'))
+  // An unknown type fixed on disk while the modal is open must not come back.
+  for (const unknown of [proto, { typo: own }]) {
+    assert.deepEqual(await saveAfter(unknown, addRow, {}), {
+      ...empty, 'issue-repair': { pi: { model: 'openai/edited' } }
+    })
+  }
   assert.equal(await saveAfter(undefined, addRow, { 'local-dev': null }), undefined)
   assert.match(String(internal.state.errorNotice), /必须是对象/)
 
