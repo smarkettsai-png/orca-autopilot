@@ -1649,6 +1649,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   let installArgs: string[] = []
   await saveAgentConfig({
     ...checked,
+    findExecutable: () => process.execPath,
     runner: async (_cmd, args) => {
       if (args.includes('install')) installArgs = args
       return commandResult('{}')
@@ -1657,6 +1658,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   assert.equal(installArgs[installArgs.indexOf('--expect-repository-id') + 1], 'R_upstream')
   await assert.rejects(saveAgentConfig({
     ...checked,
+    findExecutable: () => process.execPath,
     runner: async () => ({ exitCode: 2, stdout: '', stderr: 'error: unrecognized arguments: --expect-repository-id R_upstream' })
   }), /github-issue-autopilot 版本过旧/)
 

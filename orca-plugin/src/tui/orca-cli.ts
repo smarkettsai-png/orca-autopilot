@@ -1609,6 +1609,7 @@ export async function saveAgentConfig(params: {
   workTypeLaunch?: WorkTypeLaunchConfig
   workerMode?: WorkerMode | null
   runner?: CommandRunner
+  findExecutable?: Parameters<typeof resolvePythonCommand>[0]
 }): Promise<string> {
   const runner = params.runner ?? defaultRunner
   const existing = findAutopilotConfigForRepo(params.repoPath, null)
@@ -1635,7 +1636,7 @@ export async function saveAgentConfig(params: {
     workerMode: params.workerMode,
     existing
   })
-  const res = await runPython(runner, args, { timeoutMs: 45_000 })
+  const res = await runPython(runner, args, { timeoutMs: 45_000 }, params.findExecutable)
   if (res.exitCode !== 0) {
     // Never retry without the check: that could overwrite another repo's settings.
     if (/unrecognized arguments:.*--expect-repository-id/.test(res.stderr)) {
