@@ -3,9 +3,11 @@
 // Features an always-ready bottom composer, slash command palette (/bug, /direct,
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
+import { existsSync } from 'node:fs'
 import { basename } from 'node:path'
 import {
   findAutopilotConfigForRepo,
+  getInstallConfigPath,
   hasWorkTypeContainers,
   mergeWorkTypeEdits,
   resolveInstallRepositoryId
@@ -1305,6 +1307,10 @@ export class IssueBoardTui {
         undefined,
         repositoryId
       )
+      const installPath = getInstallConfigPath(repositoryId)
+      if (existsSync(installPath) && current?.configPath !== installPath) {
+        throw new Error(`无法读取现有设置，未保存以免覆盖：${installPath}`)
+      }
       if ((current?.configPath ?? null) !== modal.loadedConfigPath) {
         throw new Error('设置所属的仓库已变化，请刷新后重新打开 /agent')
       }

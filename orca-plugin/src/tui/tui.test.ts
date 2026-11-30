@@ -29,6 +29,7 @@ import {
   isHandoffSessionTitle,
   looksLikeLocalAttentionNeeded,
   readLocalDevLock,
+  resolveInstallRepositoryId,
   type CommandRunner
 } from '../board-data'
 import {
@@ -1636,6 +1637,15 @@ test('a linked worktree uses the config install writes when gh and origin resolv
     ])
   }
 
+  // The installer retries a dropped connection, so one must not block a save it would complete.
+  let attempts = 0
+  const flaky = async () => ++attempts < 3 ? { exitCode: 1, stdout: '', stderr: 'unexpected EOF' } : commandResult('{"id":"R_upstream"}')
+  assert.equal(await resolveInstallRepositoryId(worktree, flaky), 'R_upstream')
+  assert.equal(attempts, 3)
+  attempts = 0
+  assert.equal(await resolveInstallRepositoryId(worktree, async () => { attempts += 1; return { exitCode: 1, stdout: '', stderr: 'not found' } }), null)
+  assert.equal(attempts, 1)
+
   // An unresolved repo, or one that resolves differently by save time, must not overwrite unseen settings.
   rmSync(originDir, { recursive: true, force: true })
   repositoryId = null
@@ -1648,6 +1658,17 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   await addAndSave()
   assert.equal(saved.length, 0)
   assert.match(String(internal.state.errorNotice), /仓库已变化/)
+
+  // install would replace a config the console cannot use, so neither a blank page nor origin's config may be saved.
+  for (const withOriginConfig of [false, true]) {
+    writeFileSync(join(installDir, 'autopilot.json'), JSON.stringify({ orca: { work_type_launch: own }, repositories: [] }))
+    if (withOriginConfig) write(originDir, 'fork/demo', { default_agent: 'pi', work_type_launch: own })
+    await open()
+    await addAndSave()
+    assert.equal(saved.length, 0)
+    assert.match(String(internal.state.errorNotice), /仓库已变化|无法读取/)
+  }
+  rmSync(originDir, { recursive: true, force: true })
 
   // Without Autopilot, a first save still installs; an ID with no directory keeps the slug match.
   rmSync(installDir, { recursive: true, force: true })

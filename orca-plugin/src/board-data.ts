@@ -139,6 +139,15 @@ export function getAutopilotStateRoot(): string {
   return join(homedir(), '.local', 'state', 'github-issue-autopilot')
 }
 
+// Mirrors stable_key in autopilot_admin.py.
+function installStateKey(repositoryId: string): string {
+  return createHash('sha256').update(repositoryId).digest('hex').slice(0, 12)
+}
+
+export function getInstallConfigPath(repositoryId: string): string {
+  return join(getAutopilotStateRoot(), installStateKey(repositoryId), 'autopilot.json')
+}
+
 export function findAutopilotConfigForRepo(
   repoPath: string | null,
   repository: string | null,
@@ -153,10 +162,8 @@ export function findAutopilotConfigForRepo(
   } catch {
     return null
   }
-  // Mirrors stable_key in autopilot_admin.py: the directory install writes wins over a path or slug match.
-  const installKey = repositoryId
-    ? createHash('sha256').update(repositoryId).digest('hex').slice(0, 12)
-    : null
+  // The directory install writes wins over a path or slug match.
+  const installKey = repositoryId ? installStateKey(repositoryId) : null
   if (installKey && entries.includes(installKey)) {
     entries = [installKey, ...entries.filter((name) => name !== installKey)]
   }
@@ -801,7 +808,10 @@ export async function resolveInstallRepositoryId(
   repoPath: string,
   runner: CommandRunner = defaultRunner
 ): Promise<string | null> {
-  const gh = await runner('gh', ['repo', 'view', '--json', 'id'], { cwd: repoPath })
+  const view = () => runner('gh', ['repo', 'view', '--json', 'id'], { cwd: repoPath })
+  let gh = await view()
+  // The installer retries a dropped connection twice.
+  for (let i = 0; i < 2 && gh.exitCode !== 0 && gh.stderr.includes('EOF'); i += 1) gh = await view()
   if (gh.exitCode !== 0) return null
   try {
     const value: unknown = JSON.parse(gh.stdout)
