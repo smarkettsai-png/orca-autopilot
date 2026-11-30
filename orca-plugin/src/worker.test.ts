@@ -11,6 +11,10 @@ type Event = 'agent.status.changed' | 'workspace.changed'
 const local = { id: 'local', path: win32.join(win32.parse(tmpdir()).root || '\\', 'Orca repos', '專案'), hostId: 'local' }
 const remote = { id: 'remote', path: "/srv/團隊's projects/專案", hostId: 'ssh:server' }
 const flags = ['-c', 'core.fsmonitor=false']
+const serverWorkspace = { id: 'repo-1::/lan/team/專案', path: '/lan/team/專案' }
+const serverEnv = 'env-1'
+const serverCreateArgs = ['terminal', 'create', '--environment', serverEnv, '--worktree', 'id:' + serverWorkspace.id,
+  '--title', 'Autopilot', '--command', "exec orca-autopilot '/lan/team/專案'", '--focus', '--json']
 
 function setup(t: TestContext, fixtures: Fixtures, bunExitCode = 0) {
   const sandbox = mkdtempSync(join(tmpdir(), 'autopilot-worker-'))
@@ -25,7 +29,11 @@ function setup(t: TestContext, fixtures: Fixtures, bunExitCode = 0) {
     { cmd: 'git', args: [...flags, '-C', local.path, 'rev-parse', '--show-toplevel'], result: { stdout: '', stderr: '', exitCode: 1 } },
     { cmd: 'git', args: [...flags, '-C', local.path, 'remote', 'get-url', 'origin'], result: { stdout: 'git@github.com:owner/repo.git', stderr: '', exitCode: 0 } },
     { cmd: 'git', args: [...flags, '-C', local.path, 'branch', '--show-current'], result: { stdout: '', stderr: '', exitCode: 1 } },
-    { cmd: 'gh', args: ['issue', 'list', '--state', 'all', '--limit', '40', '--json', 'number,title,state,url,createdAt,updatedAt,closedAt,labels'], result: { stdout: '[]', stderr: '', exitCode: 0 } }
+    { cmd: 'gh', args: ['issue', 'list', '--state', 'all', '--limit', '40', '--json', 'number,title,state,url,createdAt,updatedAt,closedAt,labels'], result: { stdout: '[]', stderr: '', exitCode: 0 } },
+    { cmd: 'orca', args: ['environment', 'list', '--json'], result: { stdout: JSON.stringify({ ok: true, result: { environments: [{ id: 'env-down' }, { id: serverEnv }] } }), stderr: '', exitCode: 0 } },
+    { cmd: 'orca', args: ['worktree', 'list', '--environment', 'env-down', '--json'], result: { stdout: '', stderr: 'not connected', exitCode: 1 } },
+    { cmd: 'orca', args: ['worktree', 'list', '--environment', serverEnv, '--json'], result: { stdout: JSON.stringify({ ok: true, result: { worktrees: [serverWorkspace] } }), stderr: '', exitCode: 0 } },
+    { cmd: 'orca', args: serverCreateArgs, result: { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: 'term-1' } } }), stderr: '', exitCode: 0 } }
   ])
   const methods: WorkerHostMethods = {
     'workspace.readContext': () => host.host.call('workspace.readContext'),
@@ -101,6 +109,21 @@ test('remote workspace sends server command string with verbatim path, no local 
   assert.deepEqual(worker.createCalls(), [{
     workspaceId: remote.id, title: 'Autopilot', command: "exec orca-autopilot '/srv/團隊'\\''s projects/專案'"
   }])
+})
+
+test('paired-server workspace missing from workspace.list opens through the orca CLI', async (t) => {
+  const worker = setup(t, { workspaceId: serverWorkspace.id, workspaces: [local] })
+  assert.equal(await worker.open(), '已在終端開啟 專案 的 Orca Autopilot 控制台')
+  assert.deepEqual(worker.createCalls(), [])
+  assert.deepEqual(worker.calls.at(-1)?.args, serverCreateArgs)
+  assert.deepEqual(worker.notifications, [])
+})
+
+test('workspace unknown to every paired server notifies', async (t) => {
+  const worker = setup(t, { workspaceId: 'repo-9::/gone', workspaces: [local] })
+  await worker.open()
+  assert.equal(worker.notifications.length, 1)
+  assert.ok(worker.calls.every(({ args }) => args[0] !== 'terminal'))
 })
 
 test('same basename on two hosts targets the right workspace id', async (t) => {
