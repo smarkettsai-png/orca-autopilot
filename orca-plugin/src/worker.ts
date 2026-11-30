@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { basename, dirname, join, posix, win32 } from 'node:path'
 import {
   buildSystemHealthAlerts,
@@ -62,6 +63,18 @@ export interface WorkerApi {
 
 const POLL_INTERVAL_MS = 15_000
 
+// A bare `orca` from the worker resolves to Orca.exe in the app folder on Windows, so use the bundled CLI.
+function resolveOrcaCli(): string {
+  const resources = (process as { resourcesPath?: string }).resourcesPath
+  const bundled = resources ? join(resources, 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca') : ''
+  return bundled && existsSync(bundled) ? bundled : 'orca'
+}
+
+function orcaResult<T>(res: { stdout: string; stderr: string; exitCode: number }, label: string): T {
+  if (res.exitCode !== 0) throw new Error(label + ' 失敗：' + (res.stderr.trim() || res.stdout.trim()))
+  return (JSON.parse(res.stdout) as { result: T }).result
+}
+
 interface WorkerOptions {
   runner?: CommandRunner
   pluginRoot?: string
@@ -109,7 +122,7 @@ export default function activate(
         if (!registeredKeys.has(key)) activeBoardTerminals.delete(key)
       }
       const active = registered.find(({ ref }) => ref.workspaceId === ctx?.workspaceId)
-      return { active, registered }
+      return { active, registered, contextId: ctx?.workspaceId }
     } catch (err) {
       trusted.sync([])
       activeBoardTerminals.clear()
@@ -301,9 +314,30 @@ export default function activate(
     }
   }
 
+  // Paired-server workspaces are absent from workspace.list and refused by terminal.create;
+  // the Orca CLI can target that server. shortcut: opens a new tab per click, reuse needs the CLI handle.
+  async function openPairedServerBoard(workspaceId: string) {
+    const cli = resolveOrcaCli()
+    const { environments = [] } = orcaResult<{ environments?: { id: string }[] }>(
+      await runner(cli, ['environment', 'list', '--json'], { timeoutMs: 15_000 }), 'orca environment list')
+    for (const { id } of environments) {
+      const listed = await runner(cli, ['worktree', 'list', '--environment', id, '--json'], { timeoutMs: 15_000 })
+      if (listed.exitCode !== 0) continue
+      const { worktrees = [] } = orcaResult<{ worktrees?: { id: string; path: string }[] }>(listed, 'orca worktree list')
+      const worktree = worktrees.find((row) => row.id === workspaceId)
+      if (!worktree) continue
+      const command = remoteBoardCommand({ workspaceId, path: worktree.path, host: { kind: 'remote', hostId: 'runtime:' + id } })
+      orcaResult(await runner(cli, ['terminal', 'create', '--environment', id, '--worktree', 'id:' + workspaceId,
+        '--title', 'Autopilot', '--command', command, '--focus', '--json'], { timeoutMs: 30_000 }), 'orca terminal create')
+      return '已在終端開啟 ' + posix.basename(worktree.path) + ' 的 Orca Autopilot 控制台'
+    }
+    throw new Error('請先在 Orca 左側選擇一個專案工作區。')
+  }
+
   async function openTerminalBoard() {
     try {
-      const { active } = await resolveActiveWorkspace()
+      const { active, contextId } = await resolveActiveWorkspace()
+      if (!active && contextId) return await openPairedServerBoard(contextId)
       if (!active?.ref.path) throw new Error('請先在 Orca 左側選擇一個專案工作區。')
       const { ref } = active
       if (ref.host.kind === 'unknown') throw new Error('無法辨識所選工作區的執行主機。')
