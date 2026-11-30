@@ -450,8 +450,13 @@ export function buildAutopilotInstallArgs(params: {
   }
   if (params.workTypeLaunch) {
     assertWorkTypeLaunch(params.workTypeLaunch)
+    // The editor rebuilds every page, so a malformed saved container would otherwise become a clear.
+    const saved: unknown = existing?.workTypeLaunch
+    if (saved !== undefined && (!isRecord(saved) || !Object.values(saved).every(isRecord))) {
+      throw new Error('work_type_launch 及各工作类型必须是对象')
+    }
     const entries = Object.entries(params.workTypeLaunch).flatMap(([workType, launches]) =>
-      Object.entries(launches).map(([agent, launch]) => ({ target: `${workType}:${agent}`, ...launch }))
+      Object.entries(launches).map(([agent, launch]) => ({ ...launch, target: `${workType}:${agent}` }))
     )
     if (entries.length === 0) args.push('--clear-work-type-launch')
     for (const { target, model, effort } of entries) {
