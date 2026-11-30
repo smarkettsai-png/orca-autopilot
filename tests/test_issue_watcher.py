@@ -2157,6 +2157,40 @@ class IssueWatcherTests(unittest.TestCase):
         )
         self.assertEqual([2], [item["issue_number"] for item in third_batch])
 
+    def test_claim_many_accepts_tracked_dependency_closed_on_github(self) -> None:
+        for status, expected in (
+            ("discarded", [2]),
+            ("failed", [2]),
+            ("needs-human", [2]),
+            ("ready-for-review", [2]),
+            ("claimed", []),
+            ("running", []),
+            ("pr-open", []),
+        ):
+            with self.subTest(status=status):
+                ledger = self.ledger()
+                ledger.connection.execute("DELETE FROM events")
+                ledger.connection.execute("DELETE FROM attempts")
+                ledger.connection.execute("DELETE FROM issues")
+                ledger.enqueue(self.issue("I_1", 1))
+                ledger.enqueue({**self.issue("I_2", 2), "body": "Blocked by: #1"})
+                ledger.connection.execute(
+                    "UPDATE issues SET status=?, lease_started_at=? "
+                    "WHERE node_id='I_1'",
+                    (status, WATCHER.iso(WATCHER.now())),
+                )
+
+                still_open = ledger.claim_many(
+                    3, is_dependency_satisfied=lambda repo, num: False
+                )
+                self.assertEqual([], still_open)
+                closed = ledger.claim_many(
+                    3, is_dependency_satisfied=lambda repo, num: num == 1
+                )
+                self.assertEqual(
+                    expected, [item["issue_number"] for item in closed]
+                )
+
     def test_claim_many_detects_dependency_cycle_and_blocks_issue(self) -> None:
         ledger = self.ledger()
         ledger.enqueue({**self.issue("I_1", 1), "body": "Blocked by: #2"})
@@ -3048,6 +3082,43 @@ class IssueWatcherTests(unittest.TestCase):
 
         with mock.patch.object(WATCHER, "command", side_effect=fake_detached):
             self.assertIsNone(WATCHER.preferred_worktree_base_branch(repo))
+
+    def test_dispatch_one_fetches_origin_before_starting_dependent_issue(self) -> None:
+        origin = self.root / "dep-origin.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(self.repo), str(origin)], check=True
+        )
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", str(origin)],
+            check=True,
+        )
+        ledger = self.ledger()
+        issue = {**self.issue(), "body": "Blocked by: #99"}
+        ledger.enqueue(issue)
+        claimed = ledger.claim_next(is_dependency_satisfied=lambda repo, num: True)
+        assert claimed is not None
+        seen: list[str] = []
+
+        def base_branch(repo):
+            seen.append(WATCHER.git(repo, "branch", "-r"))
+            raise WATCHER.WatcherError("stop after the base is chosen")
+
+        with (
+            mock.patch.object(WATCHER, "github_login", return_value="owner"),
+            mock.patch.object(WATCHER, "list_issues", return_value=[issue]),
+            mock.patch.object(
+                WATCHER, "preferred_worktree_base_branch", side_effect=base_branch
+            ),
+            mock.patch.object(
+                WATCHER,
+                "orca_call",
+                return_value={"ok": True, "result": {"task": {"id": "task_dep"}}},
+            ),
+        ):
+            result = WATCHER.dispatch_one(self.config(), ledger, "run_dep", claimed)
+
+        self.assertIn("origin/", seen[0])
+        self.assertIn("stop after the base is chosen", result["summary"])
 
     def test_dispatch_one_passes_base_branch_when_local_branch_is_ahead(self) -> None:
         config = self.config()

@@ -54,6 +54,8 @@ STOPPED_STATES = {
     "discarded",
 }
 RESOLVED_DEPENDENCY_STATES = {"accepted", "merged"}
+# These still reach a final state on their own, so GitHub cannot decide for them.
+LIVE_DEPENDENCY_STATES = {"claimed", "running", "pr-open"}
 PRUNABLE_ATTEMPT_STATES = {"failed", "discarded", "rejected"}
 PROTECTED_ISSUE_STATES = {
     "claimed",
@@ -655,18 +657,19 @@ class Ledger:
             "SELECT repository, depends_on FROM issues WHERE status IN ('queued', "
             "'retry-pending')"
         ).fetchall()
-        known = {
+        ledger_decides = {
             (str(row["repository"]), int(row["issue_number"]))
             for row in self.connection.execute(
-                "SELECT repository, issue_number FROM issues"
+                "SELECT repository, issue_number, status FROM issues"
             ).fetchall()
+            if row["status"] in RESOLVED_DEPENDENCY_STATES | LIVE_DEPENDENCY_STATES
         }
         resolved: dict[tuple[str, int], bool] = {}
         for row in candidates:
             repo = str(row["repository"])
             for dep in normalize_depends_on(row["depends_on"]):
                 key = (repo, dep)
-                if key not in known and key not in resolved:
+                if key not in ledger_decides and key not in resolved:
                     try:
                         resolved[key] = bool(is_dependency_satisfied(repo, dep))
                     except Exception:
@@ -742,10 +745,12 @@ class Ledger:
                         continue
                     unmet = []
                     for dep in deps:
-                        if dep in statuses:
-                            if statuses[dep] not in RESOLVED_DEPENDENCY_STATES:
-                                unmet.append(dep)
-                        elif not external_satisfied.get((repo, dep), False):
+                        status = statuses.get(dep)
+                        if status in RESOLVED_DEPENDENCY_STATES:
+                            continue
+                        if status in LIVE_DEPENDENCY_STATES or not (
+                            external_satisfied.get((repo, dep), False)
+                        ):
                             unmet.append(dep)
                     if unmet:
                         continue
@@ -2741,7 +2746,8 @@ def dispatch_one(
                 run_id=repair_run_id,
             )
             return {"url": run["url"], "status": "blocked"}
-        if conflict_ctx is not None:
+        # A dependency merged outside Autopilot may not be in the local refs yet.
+        if conflict_ctx is not None or run.get("depends_on"):
             command(
                 ["git", "-C", str(repository["repo_path"]), "fetch", "origin"],
                 timeout=COMMAND_TIMEOUT_SECONDS,
