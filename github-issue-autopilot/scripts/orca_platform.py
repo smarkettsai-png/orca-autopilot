@@ -24,14 +24,20 @@ else:
 IS_WINDOWS = sys.platform == "win32"
 PathStyle = Literal["posix", "windows"]
 RUNTIME_FILES: tuple[str, ...] = (
-    "autopilot_admin.py", "issue_watcher.py", "orca_platform.py",
+    "autopilot_admin.py",
+    "issue_watcher.py",
+    "orca_platform.py",
 )
 
 
 COORDINATOR_LOCK_FILENAME = "coordinator.lock"
 PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 WORK_TYPES = (
-    "issue-repair", "pr-conflict", "issue-handoff", "local-dev", "branch-sync",
+    "issue-repair",
+    "pr-conflict",
+    "issue-handoff",
+    "local-dev",
+    "branch-sync",
 )
 
 
@@ -114,7 +120,8 @@ def process_alive(pid: int) -> bool | None:
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.GetExitCodeProcess.argtypes = (
-        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
     )
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
@@ -151,8 +158,10 @@ def try_lock(path: Path) -> BinaryIO | None:
 
 
 def resolve_orca_cli(configured: str | None) -> str:
-    return os.environ.get("ORCA_CLI_COMMAND") or configured or (
-        "orca-ide" if sys.platform.startswith("linux") else "orca"
+    return (
+        os.environ.get("ORCA_CLI_COMMAND")
+        or configured
+        or ("orca-ide" if sys.platform.startswith("linux") else "orca")
     )
 
 
