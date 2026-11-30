@@ -135,7 +135,7 @@ export type GithubIssueRow = {
 
 export function getAutopilotStateRoot(): string {
   const override = process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT
-  if (override && override.trim()) return resolve(override)
+  if (override && override.trim()) return resolve(override.replace(/^~(?=$|[\\/])/, () => homedir()))
   return join(homedir(), '.local', 'state', 'github-issue-autopilot')
 }
 

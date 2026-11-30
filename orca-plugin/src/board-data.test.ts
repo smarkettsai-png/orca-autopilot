@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -13,6 +13,7 @@ import {
   extractTerminalQuestion,
   fetchGithubPullRequests,
   findAutopilotConfigForRepo,
+  getAutopilotStateRoot,
   findBundledHandoffSkill,
   hasAutopilotReceipt,
   hasHandoffCreatedIssue,
@@ -389,6 +390,23 @@ test('readPiModels returns null for missing or malformed settings', (t) => {
   }
   writeFileSync(settingsPath, '{}')
   assert.deepEqual(readPiModels(agentDir), [])
+})
+
+test('getAutopilotStateRoot expands ~ like the installer', () => {
+  const previous = process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT
+  try {
+    for (const [value, expected] of [
+      ['~', homedir()],
+      ['~/autopilot-state', join(homedir(), 'autopilot-state')],
+      [join(tmpdir(), '~state'), join(tmpdir(), '~state')]
+    ]) {
+      process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT = value
+      assert.equal(getAutopilotStateRoot(), expected)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT
+    else process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT = previous
+  }
 })
 
 test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopilotInstallArgs preserves them', () => {
