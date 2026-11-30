@@ -1570,6 +1570,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   const saved: Array<Parameters<typeof saveAgentConfig>[0]> = []
   const tui = new IssueBoardTui(worktree, {
     writeOutput: () => {},
+    launchRunner: runner,
     resolveInstallRepositoryId: async () => repositoryId,
     saveAgentConfig: async (params) => {
       saved.push(params)
@@ -1578,6 +1579,11 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   })
   const internal = tui as unknown as {
     state: TuiState
+    refresh: () => Promise<void>
+    handleComposerSubmit: (text: string) => Promise<void>
+    handleSyncDivergedBranch: (item: unknown) => Promise<void>
+    handleToggleWorkerMode: (arg: string) => Promise<void>
+    handleEnableAutopilot: () => Promise<void>
     handleEvent: (event: ReturnType<InputParser['feed']>[number]) => void
   }
   const parser = new InputParser()
@@ -1649,6 +1655,30 @@ test('a linked worktree uses the config install writes when gh and origin resolv
     }
   })
   assert.equal(installArgs[installArgs.indexOf('--expect-repository-id') + 1], 'R_upstream')
+  await assert.rejects(saveAgentConfig({
+    ...checked,
+    runner: async () => ({ exitCode: 2, stdout: '', stderr: 'error: unrecognized arguments: --expect-repository-id R_upstream' })
+  }), /github-issue-autopilot 版本过旧/)
+
+  // The console's own handlers must carry the ID, not only the helpers they call.
+  internal.refresh = async () => {}
+  launches.length = 0
+  for (const mode of ['handoff', 'local'] as const) {
+    internal.state.composer.mode = mode
+    await internal.handleComposerSubmit('fork launch')
+  }
+  await internal.handleSyncDivergedBranch({
+    id: 'sync', syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: true, dirty: false }
+  })
+  assert.deepEqual(launches, [
+    ['pi', '--model', 'openai/handoff', '--effort', 'high'],
+    ['pi', '--model', 'openai/local', '--effort', 'medium'],
+    ['pi', '--model', 'openai/sync', '--effort', 'low']
+  ])
+  saved.length = 0
+  await internal.handleToggleWorkerMode('on')
+  await internal.handleEnableAutopilot()
+  assert.deepEqual(saved.map((params) => params.repositoryId), ['R_upstream', 'R_upstream'])
 
   // The installer retries a dropped connection, so one must not block a save it would complete.
   let attempts = 0
@@ -1688,6 +1718,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   await open()
   await addAndSave()
   assert.deepEqual({ ...saved[0]?.workTypeLaunch?.['pr-conflict'] }, { pi: { model: 'openai/new' } })
+  assert.equal(saved[0]?.agentLaunch, undefined, 'nothing was loaded, so nothing may be cleared')
   write(originDir, 'fork/demo', { default_agent: 'pi', work_type_launch: own })
   await open()
   assert.deepEqual(settings().workTypeLaunch['local-dev'].pi, own['local-dev'].pi)

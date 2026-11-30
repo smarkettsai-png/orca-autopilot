@@ -1637,6 +1637,10 @@ export async function saveAgentConfig(params: {
   })
   const res = await runPython(runner, args, { timeoutMs: 45_000 })
   if (res.exitCode !== 0) {
+    // Never retry without the check: that could overwrite another repo's settings.
+    if (/unrecognized arguments:.*--expect-repository-id/.test(res.stderr)) {
+      throw new Error(`github-issue-autopilot 版本过旧，未保存，请先更新：${adminScript}`)
+    }
     throw new Error(res.stderr.trim() || res.stdout.trim() || '保存 Agent 配置失败')
   }
   return `已更新执行 Agent 为 ${params.defaultAgent.trim()}（允许：${normalizedAllowed.join(', ')}）`

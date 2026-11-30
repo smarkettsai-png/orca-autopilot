@@ -6,6 +6,7 @@
 import { existsSync } from 'node:fs'
 import { basename } from 'node:path'
 import {
+  type CommandRunner,
   findAutopilotConfigForRepo,
   getInstallConfigPath,
   hasWorkTypeContainers,
@@ -70,6 +71,7 @@ export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
   writeOutput?: (chunk: string) => void
   saveAgentConfig?: typeof saveAgentConfig
+  launchRunner?: CommandRunner
   resolveInstallRepositoryId?: (repoPath: string) => Promise<string | null>
   title?: string
   setTerminalTitle?: (title: string) => Promise<boolean> | boolean
@@ -111,6 +113,7 @@ export class IssueBoardTui {
   private readonly openUrl: (url: string) => Promise<void> | void
   private readonly writeOutput: (chunk: string) => void
   private readonly saveAgentConfig: typeof saveAgentConfig
+  private readonly launchRunner: CommandRunner | undefined
   private readonly resolveInstallRepositoryId: (repoPath: string) => Promise<string | null>
   private readonly setTerminalTitle: (title: string) => Promise<boolean> | boolean
   private customTitle: string | null
@@ -132,6 +135,7 @@ export class IssueBoardTui {
     this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
     this.saveAgentConfig = options?.saveAgentConfig ?? saveAgentConfig
+    this.launchRunner = options?.launchRunner
     this.resolveInstallRepositoryId = options?.resolveInstallRepositoryId ?? resolveInstallRepositoryId
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
@@ -1124,7 +1128,8 @@ export class IssueBoardTui {
         followUpOf,
         savedAttachments: attachments,
         existingIssueNumbers,
-        pendingHandoffs: this.pendingHandoffs
+        pendingHandoffs: this.pendingHandoffs,
+        runner: this.launchRunner
       })
       c.text = ''
       c.attachments = []
@@ -1204,7 +1209,8 @@ export class IssueBoardTui {
         syncBranch: item.syncBranch,
         defaultAgent: snap?.defaultAgent ?? snap?.preferredAgent ?? null,
         repository: snap?.repository ?? null,
-        installRepositoryId: snap?.installRepositoryId
+        installRepositoryId: snap?.installRepositoryId,
+        runner: this.launchRunner
       })
       void this.refresh(true)
     } catch (err) {
@@ -1233,6 +1239,7 @@ export class IssueBoardTui {
     try {
       await this.saveAgentConfig({
         repoPath,
+        repositoryId: snap?.installRepositoryId ?? undefined,
         defaultAgent: agent,
         allowedAgents,
         workerMode: nextMode
@@ -1260,6 +1267,7 @@ export class IssueBoardTui {
     try {
       await this.saveAgentConfig({
         repoPath,
+        repositoryId: snap?.installRepositoryId ?? undefined,
         defaultAgent: agent,
         allowedAgents
       })
@@ -1319,7 +1327,8 @@ export class IssueBoardTui {
         repositoryId,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
-        agentLaunch: modal.agentLaunch,
+        // An empty map saves as a clear, so send it only for a config the modal loaded.
+        agentLaunch: modal.loadedConfigPath || Object.keys(modal.agentLaunch).length ? modal.agentLaunch : undefined,
         workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current?.workTypeLaunch)
       })
       this.state.modal = { type: 'none' }
