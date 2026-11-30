@@ -4,7 +4,12 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
-import { findAutopilotConfigForRepo, hasWorkTypeContainers, mergeWorkTypeEdits } from '../board-data'
+import {
+  findAutopilotConfigForRepo,
+  hasWorkTypeContainers,
+  mergeWorkTypeEdits,
+  resolveInstallRepositoryId
+} from '../board-data'
 import {
   AGENT_EFFORTS,
   WORK_TYPES,
@@ -63,6 +68,7 @@ export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
   writeOutput?: (chunk: string) => void
   saveAgentConfig?: typeof saveAgentConfig
+  resolveInstallRepositoryId?: (repoPath: string) => Promise<string | null>
   title?: string
   setTerminalTitle?: (title: string) => Promise<boolean> | boolean
 }
@@ -103,6 +109,7 @@ export class IssueBoardTui {
   private readonly openUrl: (url: string) => Promise<void> | void
   private readonly writeOutput: (chunk: string) => void
   private readonly saveAgentConfig: typeof saveAgentConfig
+  private readonly resolveInstallRepositoryId: (repoPath: string) => Promise<string | null>
   private readonly setTerminalTitle: (title: string) => Promise<boolean> | boolean
   private customTitle: string | null
   private currentTerminalTitle = ''
@@ -123,6 +130,7 @@ export class IssueBoardTui {
     this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
     this.saveAgentConfig = options?.saveAgentConfig ?? saveAgentConfig
+    this.resolveInstallRepositoryId = options?.resolveInstallRepositoryId ?? resolveInstallRepositoryId
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
     })
@@ -401,7 +409,12 @@ export class IssueBoardTui {
       this.showError('看板仍在加载，请稍后再试')
       return
     }
-    const config = findAutopilotConfigForRepo(snap.repoPath || this.targetPath, snap.repository)
+    const config = findAutopilotConfigForRepo(
+      snap.repoPath || this.targetPath,
+      snap.repository,
+      undefined,
+      snap.installRepositoryId
+    )
     // The pages are rebuilt below, so a malformed container would open as empty and save as a clear.
     if (!hasWorkTypeContainers(config?.workTypeLaunch)) {
       this.showError('work_type_launch 及各工作类型必须是对象')
@@ -429,6 +442,7 @@ export class IssueBoardTui {
       agentLaunch: Object.assign(Object.create(null), agentLaunch),
       workTypeLaunch,
       loadedWorkTypeLaunch: config?.workTypeLaunch ?? {},
+      loadedConfigPath: config?.configPath ?? null,
       modelInput: null,
       modelPicker: null,
       cursor: 0,
@@ -1098,6 +1112,7 @@ export class IssueBoardTui {
       await submitIssueFromTui({
         repoPath,
         repository: snap?.repository ?? null,
+        installRepositoryId: snap?.installRepositoryId,
         autopilotInstalled: Boolean(snap?.autopilotInstalled),
         defaultAgent: snap?.defaultAgent ?? null,
         mode: c.mode,
@@ -1186,7 +1201,8 @@ export class IssueBoardTui {
         repoPath,
         syncBranch: item.syncBranch,
         defaultAgent: snap?.defaultAgent ?? snap?.preferredAgent ?? null,
-        repository: snap?.repository ?? null
+        repository: snap?.repository ?? null,
+        installRepositoryId: snap?.installRepositoryId
       })
       void this.refresh(true)
     } catch (err) {
@@ -1280,13 +1296,24 @@ export class IssueBoardTui {
     modal.saving = true
     this.render()
     try {
-      const current = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
+      // install replaces whole fields, so never save over a config the modal did not load.
+      const repositoryId = await this.resolveInstallRepositoryId(repoPath)
+      if (!repositoryId) throw new Error('无法通过 gh 确认当前仓库，未保存以免覆盖已有设置')
+      const current = findAutopilotConfigForRepo(
+        repoPath,
+        this.state.snapshot?.repository ?? null,
+        undefined,
+        repositoryId
+      )
+      if ((current?.configPath ?? null) !== modal.loadedConfigPath) {
+        throw new Error('设置所属的仓库已变化，请刷新后重新打开 /agent')
+      }
       await this.saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
         agentLaunch: modal.agentLaunch,
-        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current)
+        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current?.workTypeLaunch)
       })
       this.state.modal = { type: 'none' }
       this.render()

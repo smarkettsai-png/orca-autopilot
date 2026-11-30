@@ -32,6 +32,7 @@ import {
   readLocalDevLock,
   readPiModels,
   resolveGitRepository,
+  resolveInstallRepositoryId,
   resolvePreferredAgent,
   workTypeLaunchArgs,
   type AutopilotConfigInfo,
@@ -500,7 +501,7 @@ export async function loadBoardSnapshot(
   const repository = gitInfo.repository
   const autopilot = findAutopilotConfigForRepo(repoPath, repository)
 
-  const [ledgerRows, ghResult, pullRequests, agentState, installedAgents, autopilotRunning, branchSync] =
+  const [ledgerRows, ghResult, pullRequests, agentState, installedAgents, autopilotRunning, branchSync, installRepositoryId] =
     await Promise.all([
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
@@ -508,12 +509,15 @@ export async function loadBoardSnapshot(
       collectOrcaAgentState(repoPath, runner),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
-      inspectLocalBranchSync(repoPath, snapshotRunner)
+      inspectLocalBranchSync(repoPath, snapshotRunner),
+      resolveInstallRepositoryId(repoPath, runner)
     ])
   const githubIssues = ghResult.issues
+  // Agent settings follow install; Issue and ledger data keep their own source.
+  const agentConfig = findAutopilotConfigForRepo(repoPath, repository, undefined, installRepositoryId)
 
   const preferredAgent = await resolvePreferredAgent(
-    autopilot?.defaultAgent ?? null,
+    agentConfig?.defaultAgent ?? null,
     runner,
     installedAgents
   )
@@ -1266,12 +1270,13 @@ export async function loadBoardSnapshot(
   return {
     projectName: basename(repoPath),
     repository: autopilot?.repository || repository,
+    installRepositoryId,
     repoPath,
     autopilotInstalled: Boolean(autopilot),
     autopilotRunning,
     workerMode: autopilot?.workerMode ?? null,
-    defaultAgent: autopilot?.defaultAgent ?? null,
-    allowedAgents: autopilot?.allowedAgents ?? [],
+    defaultAgent: agentConfig?.defaultAgent ?? null,
+    allowedAgents: agentConfig?.allowedAgents ?? [],
     installedAgents,
     piModels: readPiModels(),
     preferredAgent,
@@ -1297,6 +1302,7 @@ export function withAgentPreamble(agent: string, prompt: string): string {
 export async function submitIssueFromTui(params: {
   repoPath: string
   repository: string | null
+  installRepositoryId?: string | null
   autopilotInstalled: boolean
   defaultAgent: string | null
   mode: SubmitMode
@@ -1319,7 +1325,7 @@ export async function submitIssueFromTui(params: {
 
   if (params.mode === 'local') {
     const agent = await resolvePreferredAgent(params.defaultAgent, runner)
-    const modelArgs = workTypeLaunchArgs('local-dev', agent, params.repoPath, params.repository)
+    const modelArgs = workTypeLaunchArgs('local-dev', agent, params.repoPath, params.repository, params.installRepositoryId)
     const branchRes = await runner('git', ['-C', params.repoPath, 'branch', '--show-current'], {
       timeoutMs: 5_000
     })
@@ -1481,7 +1487,7 @@ export async function submitIssueFromTui(params: {
       'launch',
       '--agent',
       agent,
-      ...workTypeLaunchArgs('issue-handoff', agent, params.repoPath, params.repository),
+      ...workTypeLaunchArgs('issue-handoff', agent, params.repoPath, params.repository, params.installRepositoryId),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',
@@ -1664,6 +1670,7 @@ export async function syncDivergedBranchFromTui(params: {
   syncBranch: BranchSyncStatus
   defaultAgent: string | null
   repository?: string | null
+  installRepositoryId?: string | null
   runner?: CommandRunner
 }): Promise<{ mode: 'auto-rebase' | 'agent-launched'; message: string }> {
   const runner = params.runner ?? defaultRunner
@@ -1706,7 +1713,7 @@ export async function syncDivergedBranchFromTui(params: {
       'launch',
       '--agent',
       agent,
-      ...workTypeLaunchArgs('branch-sync', agent, params.repoPath, params.repository ?? null),
+      ...workTypeLaunchArgs('branch-sync', agent, params.repoPath, params.repository ?? null, params.installRepositoryId),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',

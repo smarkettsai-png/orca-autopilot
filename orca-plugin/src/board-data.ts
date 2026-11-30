@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   cpSync,
@@ -141,7 +142,8 @@ export function getAutopilotStateRoot(): string {
 export function findAutopilotConfigForRepo(
   repoPath: string | null,
   repository: string | null,
-  stateRoot = getAutopilotStateRoot()
+  stateRoot = getAutopilotStateRoot(),
+  repositoryId: string | null = null
 ): AutopilotConfigInfo | null {
   if (!existsSync(stateRoot)) return null
   const normalizedRepoPath = repoPath ? resolve(repoPath) : null
@@ -150,6 +152,13 @@ export function findAutopilotConfigForRepo(
     entries = readdirSync(stateRoot)
   } catch {
     return null
+  }
+  // Mirrors stable_key in autopilot_admin.py: the directory install writes wins over a path or slug match.
+  const installKey = repositoryId
+    ? createHash('sha256').update(repositoryId).digest('hex').slice(0, 12)
+    : null
+  if (installKey && entries.includes(installKey)) {
+    entries = [installKey, ...entries.filter((name) => name !== installKey)]
   }
   for (const name of entries) {
     if (name === 'archives') continue
@@ -188,7 +197,7 @@ export function findAutopilotConfigForRepo(
         repository &&
         entry.repository &&
         repository.toLowerCase() === entry.repository.toLowerCase()
-      if (matchPath || matchRepo) {
+      if (name === installKey || matchPath || matchRepo) {
         const dbRel = raw.state_db || 'state.sqlite3'
         const dbPath = resolve(dir, dbRel)
         const defaultAgent = raw.orca?.default_agent?.trim() || null
@@ -317,9 +326,10 @@ export function workTypeLaunchArgs(
   workType: WorkType,
   agent: string,
   repoPath: string,
-  repository: string | null
+  repository: string | null,
+  repositoryId: string | null = null
 ): string[] {
-  const config = findAutopilotConfigForRepo(repoPath, repository)
+  const config = findAutopilotConfigForRepo(repoPath, repository, undefined, repositoryId)
   if (config?.workTypeLaunch !== undefined) assertWorkTypeLaunch(config.workTypeLaunch)
   assertAgentLaunch(config?.agentLaunch ?? {}, 'agent_launch')
   const launch = config?.workTypeLaunch?.[workType]?.[agent] ?? config?.agentLaunch?.[agent]
@@ -784,6 +794,21 @@ export async function resolveGitRepository(
     return { rootPath, repository: gh.stdout.trim() }
   }
   return { rootPath, repository: null }
+}
+
+// Same lookup as repository_metadata in autopilot_admin.py; gh may resolve another repo than origin.
+export async function resolveInstallRepositoryId(
+  repoPath: string,
+  runner: CommandRunner = defaultRunner
+): Promise<string | null> {
+  const gh = await runner('gh', ['repo', 'view', '--json', 'id'], { cwd: repoPath })
+  if (gh.exitCode !== 0) return null
+  try {
+    const value: unknown = JSON.parse(gh.stdout)
+    return isRecord(value) && typeof value.id === 'string' && value.id ? value.id : null
+  } catch {
+    return null
+  }
 }
 
 export function parseGithubRepoFromRemote(url: string): string | null {
