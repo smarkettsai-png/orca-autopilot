@@ -1540,7 +1540,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   })
   const own = {
     'issue-handoff': { pi: { model: 'openai/handoff', effort: 'high' } },
-    'local-dev': { pi: { model: 'openai/local' } },
+    'local-dev': { pi: { model: 'openai/local', effort: 'medium' } },
     'branch-sync': { pi: { model: 'openai/sync', effort: 'low' } }
   }
   const write = (dir: string, repository: string, orca: unknown) => {
@@ -1632,10 +1632,23 @@ test('a linked worktree uses the config install writes when gh and origin resolv
     })
     assert.deepEqual(launches, [
       ['pi', '--model', 'openai/handoff', '--effort', 'high'],
-      ['pi', '--model', 'openai/local'],
+      ['pi', '--model', 'openai/local', '--effort', 'medium'],
       ['pi', '--model', 'openai/sync', '--effort', 'low']
     ])
   }
+
+  // install resolves the repo again, so the save must tell it which one was checked.
+  const checked = saved[0]
+  assert.ok(checked)
+  let installArgs: string[] = []
+  await saveAgentConfig({
+    ...checked,
+    runner: async (_cmd, args) => {
+      if (args.includes('install')) installArgs = args
+      return commandResult('{}')
+    }
+  })
+  assert.equal(installArgs[installArgs.indexOf('--expect-repository-id') + 1], 'R_upstream')
 
   // The installer retries a dropped connection, so one must not block a save it would complete.
   let attempts = 0

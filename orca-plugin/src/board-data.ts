@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -133,9 +133,24 @@ export type GithubIssueRow = {
   body?: string
 }
 
+// Mirrors Path.expanduser in autopilot_admin.py, so both sides use one state root.
+function expandHome(path: string): string {
+  const windows = process.platform === 'win32'
+  const prefix = path.match(windows ? /^~[^\\/]*/ : /^~[^/]*/)?.[0]
+  if (!prefix) return path
+  const name = prefix.slice(1)
+  let home = homedir()
+  if (name && name !== userInfo().username) {
+    // shortcut: another POSIX user's home is not looked up, add a passwd lookup if anyone needs it
+    if (!windows || process.env.USERNAME !== basename(home)) return path
+    home = join(dirname(home), name)
+  }
+  return home + path.slice(prefix.length)
+}
+
 export function getAutopilotStateRoot(): string {
   const override = process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT
-  if (override && override.trim()) return resolve(override.replace(/^~(?=$|[\\/])/, () => homedir()))
+  if (override && override.trim()) return resolve(expandHome(override))
   return join(homedir(), '.local', 'state', 'github-issue-autopilot')
 }
 
@@ -464,6 +479,7 @@ export async function resolvePreferredAgent(
 export function buildAutopilotInstallArgs(params: {
   adminScript: string
   repoPath: string
+  repositoryId?: string
   defaultAgent: string
   allowedAgents?: string[]
   agentLaunch?: AgentLaunchConfig
@@ -477,6 +493,7 @@ export function buildAutopilotInstallArgs(params: {
   }
   const existing = params.existing ?? null
   const args = [params.adminScript, 'install', '--repo-path', params.repoPath, '--agent', defaultAgent]
+  if (params.repositoryId) args.push('--expect-repository-id', params.repositoryId)
 
   const extraAllowed = Array.from(
     new Set((params.allowedAgents ?? []).map((a) => a.trim()).filter((a) => a && a !== defaultAgent))

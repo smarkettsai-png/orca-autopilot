@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir, userInfo } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
@@ -398,6 +398,10 @@ test('getAutopilotStateRoot expands ~ like the installer', () => {
     for (const [value, expected] of [
       ['~', homedir()],
       ['~/autopilot-state', join(homedir(), 'autopilot-state')],
+      [`~${userInfo().username}/autopilot-state`, join(homedir(), 'autopilot-state')],
+      ...(process.platform === 'win32' && process.env.USERNAME === basename(homedir())
+        ? [['~other\\autopilot-state', join(dirname(homedir()), 'other', 'autopilot-state')]]
+        : []),
       [join(tmpdir(), '~state'), join(tmpdir(), '~state')]
     ]) {
       process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT = value
@@ -498,6 +502,9 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
     })
     assert.deepEqual(launchArgs.slice(6), [
       '--agent-model', 'pi=openai/gpt-5', '--agent-effort', 'pi=off', '--agent-model', 'codex=gpt-5'
+    ])
+    assert.deepEqual(buildAutopilotInstallArgs({ ...settings, repositoryId: 'R_one' }).slice(6), [
+      '--expect-repository-id', 'R_one'
     ])
     assert.deepEqual(buildAutopilotInstallArgs({ ...settings, agentLaunch: {} }).slice(6), [
       '--clear-agent-launch'

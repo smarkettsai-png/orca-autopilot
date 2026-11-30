@@ -1602,6 +1602,7 @@ export async function runIssueAdminAction(
 
 export async function saveAgentConfig(params: {
   repoPath: string
+  repositoryId?: string
   defaultAgent: string
   allowedAgents: string[]
   agentLaunch?: AgentLaunchConfig
@@ -1626,6 +1627,7 @@ export async function saveAgentConfig(params: {
   const args = buildAutopilotInstallArgs({
     adminScript,
     repoPath: params.repoPath,
+    repositoryId: params.repositoryId,
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
     agentLaunch: params.agentLaunch,

@@ -1316,6 +1316,7 @@ export class IssueBoardTui {
       }
       await this.saveAgentConfig({
         repoPath,
+        repositoryId,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
         agentLaunch: modal.agentLaunch,

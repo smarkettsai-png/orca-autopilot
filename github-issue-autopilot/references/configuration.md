@@ -49,6 +49,8 @@ Each launch uses the first setting that exists: the override, the general settin
 
 The model and effort flags replace the whole field. Without flags for a field, `install` keeps its current value. A clear flag cannot be combined with the model or effort flags of the same field. The two fields do not affect each other. If you reinstall with a version that does not support `work_type_launch`, the installer drops the field.
 
+`--expect-repository-id ID` makes `install` stop before any change when `gh` resolves a different repository. The console passes it when `/agent` saves.
+
 ## Configuration file
 
 Version 3 has this shape:
