@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -447,12 +447,14 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertIn("ensure", prompt)
         self.assertIn("Do not inspect Issues", prompt)
 
-    def test_precheck_skips_only_for_one_connected_coordinator(self) -> None:
+    def coordinator_config(self) -> Path:
         config = self.root / "autopilot.json"
         config.write_text(
             json.dumps(
                 {
-                    "repositories": [{"repo_path": str(self.repo)}],
+                    "repositories": [
+                        {"repository_id": "R_one", "repo_path": str(self.repo)}
+                    ],
                     "orca": {"cli": "/bin/orca"},
                     "automation": {
                         "id": "auto-1",
@@ -462,66 +464,106 @@ class AutopilotAdminTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        connected = {
-            "result": {
-                "terminals": [
-                    {
-                        "title": "Issue Autopilot Coordinator",
-                        "connected": True,
-                        "handle": "t1",
-                    }
-                ]
+        return config
+
+    def hold_coordinator_lock(self) -> None:
+        lock = PLATFORM.try_lock(self.root / PLATFORM.COORDINATOR_LOCK_FILENAME)
+        self.assertIsNotNone(lock)
+        self.addCleanup(lock.close)
+
+    def coordinator_responses(
+        self, terminals: list[dict[str, Any]]
+    ) -> Callable[..., dict[str, Any]]:
+        def respond(_orca: str | None, *args: str) -> dict[str, Any]:
+            return {
+                "result": {
+                    "runtime": {"state": "ready"},
+                    "repo": {"path": str(self.repo)},
+                    "terminals": terminals,
+                    "terminal": {"handle": "new"},
+                }
             }
-        }
-        ready = {"result": {"runtime": {"state": "ready"}}}
+
+        return respond
+
+    def test_precheck_is_healthy_while_coordinator_process_runs(self) -> None:
+        config = self.coordinator_config()
+        self.hold_coordinator_lock()
         with mock.patch.object(
-            ADMIN,
-            "orca_json",
-            side_effect=[
-                ready,
-                {"result": {"repo": {"path": str(self.repo)}}},
-                connected,
-            ],
-        ):
+            ADMIN, "orca_json", side_effect=self.coordinator_responses([])
+        ) as call:
             result = ADMIN.automation_precheck(config)
         self.assertEqual("healthy", result["status"])
         self.assertFalse(result["run_automation"])
-        # cmd.exe replaces the tab title with the running command line.
-        cmd_title = {
-            "result": {
-                "terminals": [
-                    {
-                        "title": 'cmd.exe - "py.exe" '
-                        '"runtime\\issue_watcher.py" "run" "--config" "c.json"',
-                        "connected": True,
-                        "handle": "t1",
-                    }
-                ]
-            }
+        self.assertFalse(any("create" in item.args for item in call.call_args_list))
+
+    def test_precheck_restarts_dead_coordinator_without_an_agent(self) -> None:
+        config = self.coordinator_config()
+        titles = (
+            "Issue Autopilot Coordinator",
+            # cmd.exe replaces the tab title with the running command line.
+            'cmd.exe - "py.exe" "runtime\\issue_watcher.py" "run" "--config" "c.json"',
+        )
+        for title in titles:
+            # The watcher exited, but Orca kept its tab open on a bare shell.
+            dead = {"title": title, "connected": True, "handle": "dead"}
+            with (
+                self.subTest(title=title),
+                mock.patch.object(
+                    ADMIN, "orca_json", side_effect=self.coordinator_responses([dead])
+                ) as call,
+            ):
+                result = ADMIN.automation_precheck(config)
+                self.assertEqual("recovered", result["status"])
+                self.assertFalse(result["run_automation"])
+                self.assertEqual("new", result["terminal"])
+                self.assertIn(
+                    mock.call("/bin/orca", "terminal", "close", "--terminal", "dead"),
+                    call.call_args_list,
+                )
+
+    def test_precheck_reports_failed_recovery_without_an_agent(self) -> None:
+        config = self.coordinator_config()
+        respond = self.coordinator_responses([])
+
+        def fail_create(orca: str | None, *args: str) -> dict[str, Any]:
+            if "create" in args:
+                raise ADMIN.AdminError("cannot create terminal")
+            return respond(orca, *args)
+
+        with mock.patch.object(ADMIN, "orca_json", side_effect=fail_create):
+            result = ADMIN.automation_precheck(config)
+        self.assertEqual("recovery-failed", result["status"])
+        self.assertFalse(result["run_automation"])
+        self.assertIn("cannot create terminal", result["error"])
+
+    def test_ensure_keeps_a_running_coordinator(self) -> None:
+        config = self.coordinator_config()
+        self.hold_coordinator_lock()
+        tab = {
+            "title": "Issue Autopilot Coordinator",
+            "connected": True,
+            "handle": "live",
         }
         with mock.patch.object(
-            ADMIN,
-            "orca_json",
-            side_effect=[
-                ready,
-                {"result": {"repo": {"path": str(self.repo)}}},
-                cmd_title,
-            ],
+            ADMIN, "orca_json", side_effect=self.coordinator_responses([tab])
+        ) as call:
+            result = ADMIN.ensure_coordinator(config)
+        self.assertEqual({"status": "running", "terminal": "live"}, result)
+        self.assertFalse(any("close" in item.args for item in call.call_args_list))
+
+    def test_ensure_waits_for_a_closed_coordinator_to_exit(self) -> None:
+        config = self.coordinator_config()
+        lock = PLATFORM.try_lock(self.root / PLATFORM.COORDINATOR_LOCK_FILENAME)
+        self.assertIsNotNone(lock)
+        with (
+            mock.patch.object(
+                ADMIN, "orca_json", side_effect=self.coordinator_responses([])
+            ),
+            mock.patch.object(ADMIN.time, "sleep", side_effect=lambda _: lock.close()),
         ):
-            result = ADMIN.automation_precheck(config)
-        self.assertEqual("healthy", result["status"])
-        with mock.patch.object(
-            ADMIN,
-            "orca_json",
-            side_effect=[
-                ready,
-                {"result": {"repo": {"path": str(self.repo)}}},
-                {"result": {"terminals": []}},
-            ],
-        ):
-            result = ADMIN.automation_precheck(config)
-        self.assertEqual("needs-recovery", result["status"])
-        self.assertTrue(result["run_automation"])
+            result = ADMIN.ensure_coordinator(config)
+        self.assertEqual({"status": "started", "terminal": "new"}, result)
 
     def test_precheck_pauses_when_repository_path_is_missing(self) -> None:
         config = self.root / "autopilot.json"

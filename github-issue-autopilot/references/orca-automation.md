@@ -2,7 +2,7 @@
 
 請從儲存庫的執行主機執行 `python scripts/autopilot_admin.py install --repo-path PATH --agent codex`。Windows 本機儲存庫使用本機 Orca，Linux 伺服器上的儲存庫使用該伺服器的 Orca 終端機。CLI 依序採用 `ORCA_CLI_COMMAND`、既有設定的 `orca.cli`，以及平台預設值（Linux 為 `orca-ide`，Windows 為 `orca`）。
 
-The Automation runs every three minutes against the existing repository workspace with a fresh Agent session. Its bounded precheck skips the Agent while exactly one connected `Issue Autopilot Coordinator` terminal exists, so the normal three-minute health check does not consume an Agent turn. If the coordinator is missing or its state is unknown, the Automation starts an Agent whose only job is to run the deterministic `ensure` command. The coordinator then owns Issue polling and supervised worker dispatch.
+The Automation runs its bounded precheck every three minutes. The running coordinator locks `coordinator.lock` in its state directory, and the operating system frees the lock when the process exits. If the lock is held, the precheck reports `healthy`. If the lock is free, the precheck closes leftover `Issue Autopilot Coordinator` terminals, starts one new coordinator, and reports `recovered`. If the restart fails, the precheck reports `recovery-failed` and the next scheduled precheck tries again. The precheck always skips the Agent, so scheduled checks and recovery consume no Agent turn. The Automation prompt, which runs `ensure` in a fresh Agent session, is the fallback when Orca starts a run without the precheck. The coordinator owns Issue polling and supervised worker dispatch.
 
 The generated Automation has these fixed safety fields:
 

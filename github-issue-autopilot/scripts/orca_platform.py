@@ -13,18 +13,31 @@ import sys
 from collections.abc import Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import BinaryIO, Literal
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 IS_WINDOWS = sys.platform == "win32"
 PathStyle = Literal["posix", "windows"]
 RUNTIME_FILES: tuple[str, ...] = (
-    "autopilot_admin.py", "issue_watcher.py", "orca_platform.py",
+    "autopilot_admin.py",
+    "issue_watcher.py",
+    "orca_platform.py",
 )
 
 
+COORDINATOR_LOCK_FILENAME = "coordinator.lock"
 PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 WORK_TYPES = (
-    "issue-repair", "pr-conflict", "issue-handoff", "local-dev", "branch-sync",
+    "issue-repair",
+    "pr-conflict",
+    "issue-handoff",
+    "local-dev",
+    "branch-sync",
 )
 
 
@@ -107,7 +120,8 @@ def process_alive(pid: int) -> bool | None:
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.GetExitCodeProcess.argtypes = (
-        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
     )
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
@@ -125,9 +139,29 @@ def process_alive(pid: int) -> bool | None:
         kernel.CloseHandle(handle)
 
 
+def try_lock(path: Path) -> BinaryIO | None:
+    """Lock path until the returned handle closes; the OS frees it on process death."""
+    handle = path.open("a+b")
+    try:
+        if sys.platform == "win32":
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        handle.close()
+        return None
+    except OSError:
+        handle.close()
+        raise
+    return handle
+
+
 def resolve_orca_cli(configured: str | None) -> str:
-    return os.environ.get("ORCA_CLI_COMMAND") or configured or (
-        "orca-ide" if sys.platform.startswith("linux") else "orca"
+    return (
+        os.environ.get("ORCA_CLI_COMMAND")
+        or configured
+        or ("orca-ide" if sys.platform.startswith("linux") else "orca")
     )
 
 

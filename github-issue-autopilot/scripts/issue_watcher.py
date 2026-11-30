@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import TracebackType
-from typing import Any
+from typing import Any, BinaryIO
 
 import orca_platform
 from orca_platform import OrcaTarget, PathStyle, WorktreeId, same_path
@@ -5025,8 +5025,19 @@ def parser() -> argparse.ArgumentParser:
     return main
 
 
+def coordinator_lock(config_path: Path) -> BinaryIO | None:
+    path = config_path.parent / orca_platform.COORDINATOR_LOCK_FILENAME
+    # A liveness check or an exiting coordinator can hold the lock briefly.
+    for _ in range(20):
+        if lock := orca_platform.try_lock(path):
+            return lock
+        time.sleep(0.25)
+    return None
+
+
 def main() -> int:
     args = parser().parse_args()
+    lock: BinaryIO | None = None
     try:
         config = load_config(args.config)
         if args.command_name == "doctor":
@@ -5114,13 +5125,14 @@ def main() -> int:
                     result["started"] = work_available(config, ledger, run_id)
                 else:
                     run_id = None
-                    code = 0
-                    if sys.stdout.isatty():
+                    result, code = {"status": "already-running"}, 0
+                    lock = coordinator_lock(args.config)
+                    if lock and sys.stdout.isatty():
                         # autopilot_admin finds the coordinator by this title;
                         # cmd.exe replaces the title Orca gave the tab.
                         sys.stdout.write("\x1b]0;Issue Autopilot Coordinator\x07")
                         sys.stdout.flush()
-                    while True:
+                    while lock:
                         missing = runtime_workspace_error(config)
                         if missing:
                             result = pause_for_missing_workspace(config, missing)
@@ -5176,6 +5188,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    finally:
+        if lock:
+            lock.close()
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return code
 

@@ -9,7 +9,7 @@ python3 scripts/autopilot_admin.py install \
   --allow-agent claude
 ```
 
-It creates the missing `agent-ready` GitHub label, a repository-specific state directory under `~/.local/state/github-issue-autopilot/`, a native Orca Automation, and an untracked marker in the Git common directory. The GUI Automation checks every three minutes and invokes an Agent only when the visible `Issue Autopilot Coordinator` terminal needs recovery. That terminal owns polling and supervised worker dispatch; no hidden Agent CLI fallback is permitted.
+It creates the missing `agent-ready` GitHub label, a repository-specific state directory under `~/.local/state/github-issue-autopilot/`, a native Orca Automation, and an untracked marker in the Git common directory. The GUI Automation checks every three minutes. If the coordinator process is not running, the precheck restarts it in a visible `Issue Autopilot Coordinator` terminal without an Agent. That terminal owns polling and supervised worker dispatch; no hidden Agent CLI fallback is permitted.
 
 `--agent` is the repository default. Each `--allow-agent ID` adds an agent that an Issue may select with one `agent:ID` label. No agent label uses the default; exactly one label overrides it; conflicting, disallowed, or unavailable choices stop visibly at `needs-human`. When the selected agent is `pi`, by default or through `agent:pi`, the repair task spec starts with an instruction to apply `/skill:dynamic-work-flow-guide` before any task action; the rest of the spec is unchanged, and other agents receive it as before. The instruction asks for the skill; it does not guarantee that the skill is installed in the Pi environment.
 
