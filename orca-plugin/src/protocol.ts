@@ -120,6 +120,13 @@ export type InstalledAgent = {
 
 export type AgentLaunchConfig = Record<string, { model: string; effort?: string }>
 
+// The blank entry means "no effort"; the rest match PI_EFFORTS in orca_platform.py.
+export const AGENT_EFFORTS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+export const WORK_TYPES = ['issue-repair', 'pr-conflict', 'issue-handoff', 'local-dev', 'branch-sync'] as const
+export type WorkType = (typeof WORK_TYPES)[number]
+export type WorkTypeLaunchConfig = Partial<Record<WorkType, AgentLaunchConfig>>
+
 export type BoardSnapshot = {
   projectName: string
   repository: string | null

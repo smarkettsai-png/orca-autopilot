@@ -23,15 +23,18 @@ RUNTIME_FILES: tuple[str, ...] = (
 
 
 PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+WORK_TYPES = (
+    "issue-repair", "pr-conflict", "issue-handoff", "local-dev", "branch-sync",
+)
 
 
-def validate_agent_launch(value: object) -> None:
+def validate_agent_launch(value: object, name: str = "orca.agent_launch") -> None:
     if not isinstance(value, dict):
-        raise ValueError("orca.agent_launch must be an object")
+        raise ValueError(f"{name} must be an object")
     for agent, launch in value.items():
         if not isinstance(agent, str) or not agent.strip():
-            raise ValueError("orca.agent_launch keys must be non-empty agent IDs")
-        field = f"orca.agent_launch.{agent}"
+            raise ValueError(f"{name} keys must be non-empty agent IDs")
+        field = f"{name}.{agent}"
         if not isinstance(launch, dict):
             raise ValueError(f"{field} must be an object")
         model = launch.get("model")
@@ -46,6 +49,18 @@ def validate_agent_launch(value: object) -> None:
             if agent == "pi" and effort not in PI_EFFORTS:
                 levels = ", ".join(sorted(PI_EFFORTS))
                 raise ValueError(f"{field}.effort must be one of {levels}")
+
+
+def validate_work_type_launch(value: object) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("orca.work_type_launch must be an object")
+    for work_type, launch in value.items():
+        if work_type not in WORK_TYPES:
+            known = ", ".join(WORK_TYPES)
+            raise ValueError(
+                f"orca.work_type_launch.{work_type} is unknown; use one of {known}"
+            )
+        validate_agent_launch(launch, f"orca.work_type_launch.{work_type}")
 
 
 class UnsafeCommandArgument(ValueError):

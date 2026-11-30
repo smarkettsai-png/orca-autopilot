@@ -195,6 +195,7 @@ def load_config(path: Path) -> dict[str, Any]:
         raise WatcherError("orca.default_agent must be included in orca.allowed_agents")
     try:
         orca_platform.validate_agent_launch(orca.get("agent_launch", {}))
+        orca_platform.validate_work_type_launch(orca.get("work_type_launch", {}))
     except ValueError as exc:
         raise WatcherError(str(exc)) from exc
     setup = orca.get("setup", "run")
@@ -2755,7 +2756,12 @@ def dispatch_one(
         )
         task_id = candidate_task_id
         agent = select_agent(issue, config)
-        launch = config["orca"].get("agent_launch", {}).get(agent, {})
+        work_type = "pr-conflict" if conflict_ctx is not None else "issue-repair"
+        overrides = config["orca"].get("work_type_launch", {}).get(work_type, {})
+        # An override replaces the general setting as a whole, effort included.
+        launch = overrides.get(agent) or config["orca"].get("agent_launch", {}).get(
+            agent, {}
+        )
         launch_args = []
         if model := launch.get("model"):
             launch_args.extend(("--model", model))

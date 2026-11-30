@@ -1216,6 +1216,314 @@ test('/agent picks a Pi model and keeps free-text editing for other agents', () 
   assert.deepEqual(settings().agentLaunch.codex, { model: 'gpt-5' })
 })
 
+test('/agent pages edit overrides per work type and keep agent choices on the general page', async () => {
+  const repoPath = join(sandboxRoot, 'agent-pages-repo')
+  const stateDir = join(sandboxRoot, 'state', 'agent-pages-repo')
+  mkdirSync(stateDir, { recursive: true })
+  writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+    orca: {
+      default_agent: 'pi',
+      allowed_agents: ['pi'],
+      agent_launch: { pi: { model: 'openai/general', effort: 'high' } },
+      work_type_launch: { 'pr-conflict': { gemini: { model: 'gemini-x' } }, typo: { pi: { model: 'openai/typo' } } }
+    },
+    repositories: [{ repo_path: repoPath }]
+  }))
+  const saved: unknown[] = []
+  const tui = new IssueBoardTui(repoPath, {
+    writeOutput: () => {},
+    saveAgentConfig: async ({ agentLaunch, workTypeLaunch }) => {
+      saved.push(JSON.parse(JSON.stringify([agentLaunch, workTypeLaunch])))
+      throw new Error('save rejected')
+    }
+  })
+  const internal = tui as unknown as {
+    state: TuiState
+    handleEvent: (event: ReturnType<InputParser['feed']>[number]) => void
+    dispatchAction: (action: string, payload?: unknown) => void
+  }
+  const snapshot = makeSampleSnapshot()
+  snapshot.repoPath = repoPath
+  snapshot.installedAgents = [
+    { id: 'pi', name: 'Pi', isDefault: true },
+    { id: 'codex', name: 'Codex', isDefault: false }
+  ]
+  snapshot.piModels = ['openai/gpt-5']
+  const parser = new InputParser()
+  const send = (text: string) => {
+    for (const event of parser.feed(text)) internal.handleEvent(event)
+  }
+  const settings = () => {
+    const modal = internal.state.modal
+    assert.equal(modal.type, 'settings')
+    return modal
+  }
+  const screen = () => renderTui(internal.state, 110, 30).diffOutput(null, null).output
+
+  // Before the board loads, a linked worktree cannot find its config, so a save would clear it.
+  send('/agent\r')
+  assert.equal(internal.state.modal.type, 'none')
+  assert.equal(internal.state.errorNotice, '看板仍在加载，请稍后再试')
+  internal.state.snapshot = snapshot
+
+  send('/agent\r')
+  assert.deepEqual(settings().agentIds, ['pi', 'codex', 'gemini'])
+  assert.match(screen(), /通用 \(1\/6\) · Tab 切换页面/)
+  const pages = ['general', 'issue-repair', 'pr-conflict', 'issue-handoff', 'local-dev', 'branch-sync']
+  const labels = ['通用', 'Issue 修复', 'PR 冲突解决', 'Issue 撰写', '本地直改', '分支同步']
+  pages.forEach((page, i) => {
+    assert.equal(settings().page, page)
+    assert.ok(screen().includes(`${labels[i]} (${i + 1}/6)`))
+    send('\t')
+  })
+  assert.equal(settings().page, 'general')
+  send('\x1b[Z')
+  assert.equal(settings().page, 'branch-sync')
+  send('\t\t')
+  assert.equal(settings().page, 'issue-repair')
+
+  // Inherited row, then an override that never picks up the general effort.
+  assert.match(screen(), /继承  pi  Effort: high  模型: openai\/general/)
+  assert.match(screen(), /继承  codex  Effort: 默认  模型: 默认/)
+  settings().agentLaunch.pi.model = 'openrouter/anthropic/claude-sonnet-4.6'
+  assert.ok(renderTui(internal.state, 80, 30).diffOutput(null, null).output.includes('openrouter/anthropic/claude-sonnet-4.6'))
+  settings().agentLaunch.pi.model = 'openai/general'
+  const repair = () => settings().workTypeLaunch['issue-repair']
+  send('e')
+  assert.deepEqual(repair().pi, { model: 'openai/general', effort: 'off' })
+  assert.match(screen(), /专属  pi  Effort: off  模型: openai\/general/)
+  for (let i = 0; i < 7; i += 1) send('e')
+  assert.deepEqual(repair().pi, { model: 'openai/general' })
+  assert.match(screen(), /专属  pi  Effort: 默认  模型: openai\/general/)
+
+  // The blank model clears the override, and cancelling keeps the inherited row.
+  send('m')
+  assert.match(screen(), /继承 \/ inherit[\s\S]*openai\/gpt-5[\s\S]*openai\/general/)
+  send('\x1b[A\x1b[A\r')
+  assert.equal(repair().pi, undefined)
+  assert.match(screen(), /继承  pi  Effort: high/)
+  send('m\x1b[B\r')
+  assert.deepEqual(repair().pi, { model: 'openai/gpt-5' })
+
+  // Default agent and the allowlist only change on the general page.
+  send('\x1b[B\r ')
+  const row = renderTui(internal.state, 110, 30).hitBoxes.find((h) => h.action === 'settings-click-agent' && h.payload === 2)
+  assert.ok(row)
+  internal.dispatchAction(row.action, row.payload)
+  assert.equal(settings().cursor, 2)
+  assert.equal(settings().defaultAgent, 'pi')
+  assert.deepEqual(settings().allowedAgents, ['pi'])
+  assert.ok(!screen().includes('Enter 设为默认'))
+
+  send('\x1b[A')
+  send('e')
+  assert.equal(internal.state.errorNotice, '请先设置模型，再选择 Effort')
+  assert.equal(repair().codex, undefined)
+  send('m')
+  send('gpt-5\r')
+  send('e')
+  assert.deepEqual(repair().codex, { model: 'gpt-5', effort: 'off' })
+  send('m')
+  send('\x15\r')
+  assert.equal(repair().codex, undefined)
+
+  send('\x13')
+  await new Promise((done) => setImmediate(done))
+  assert.equal(internal.state.errorNotice, 'save rejected')
+  assert.deepEqual(saved, [[
+    { pi: { model: 'openai/general', effort: 'high' } },
+    {
+      'issue-repair': { pi: { model: 'openai/gpt-5' } },
+      'pr-conflict': { gemini: { model: 'gemini-x' } },
+      'issue-handoff': {},
+      'local-dev': {},
+      'branch-sync': {},
+      typo: { pi: { model: 'openai/typo' } }
+    }
+  ]])
+
+  send('\x1b[Z \r')
+  assert.equal(settings().page, 'general')
+  assert.equal(settings().defaultAgent, 'codex')
+  assert.deepEqual(settings().allowedAgents, ['pi', 'codex'])
+
+  // Nothing loaded means nothing to clear; clearing loaded overrides still sends the empty pages.
+  for (const [launch, expected] of [
+    [undefined, undefined],
+    [{ 'issue-repair': { pi: { model: 'openai/repair' } } }, 'sent']
+  ] as const) {
+    writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+      orca: { default_agent: 'pi', work_type_launch: launch },
+      repositories: [{ repo_path: repoPath }]
+    }))
+    internal.state.modal = { type: 'none' }
+    send('/agent\r')
+    settings().workTypeLaunch['issue-repair'] = {}
+    saved.length = 0
+    send('\x13')
+    await new Promise((done) => setImmediate(done))
+    const sent: unknown = (saved[0] as unknown[])[1]
+    if (expected) assert.deepEqual((sent as Record<string, unknown>)['issue-repair'], {})
+    else assert.equal(sent, null)
+  }
+
+  // Settings added elsewhere while the modal is open survive; only edited rows change.
+  const own = { pi: { model: 'openai/own' } }
+  const added = { codex: { model: 'gpt-added' } }
+  const write = (launch: unknown) => writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+    orca: { default_agent: 'pi', work_type_launch: launch },
+    repositories: [{ repo_path: repoPath }]
+  }))
+  const saveAfter = async (before: unknown, edit: () => void, after: unknown) => {
+    write(before)
+    internal.state.modal = { type: 'none' }
+    send('/agent\r')
+    edit()
+    write(after)
+    saved.length = 0
+    internal.state.errorNotice = null
+    send('\x13')
+    await new Promise((done) => setImmediate(done))
+    return (saved[0] as unknown[] | undefined)?.[1]
+  }
+  const empty = { 'pr-conflict': {}, 'issue-handoff': {}, 'local-dev': {}, 'branch-sync': {} }
+  const none = () => {}
+  assert.equal(await saveAfter(undefined, none, { 'local-dev': own }), null)
+  assert.equal(await saveAfter({ 'issue-repair': own }, none, { 'issue-repair': own, 'local-dev': own }), null)
+  assert.deepEqual(
+    await saveAfter(
+      { 'issue-repair': own },
+      () => { settings().workTypeLaunch['issue-repair'].pi = { model: 'openai/edited' } },
+      { 'issue-repair': { ...own, ...added }, 'local-dev': own }
+    ),
+    { ...empty, 'issue-repair': { pi: { model: 'openai/edited' }, ...added }, 'local-dev': own }
+  )
+  assert.deepEqual(
+    await saveAfter(
+      { 'issue-repair': own },
+      () => { delete settings().workTypeLaunch['issue-repair'].pi },
+      { 'issue-repair': { ...own, ...added } }
+    ),
+    { ...empty, 'issue-repair': added }
+  )
+  const addRow = () => { settings().workTypeLaunch['issue-repair'].pi = { model: 'openai/edited' } }
+  // Even a __proto__ type must reach the save, which rejects unknown types.
+  const proto: unknown = JSON.parse('{"__proto__":{}}')
+  assert.ok(Object.keys(await saveAfter(proto, addRow, proto) as object).includes('__proto__'))
+  // An unknown type fixed on disk while the modal is open must not come back.
+  for (const unknown of [proto, { typo: own }]) {
+    assert.deepEqual(await saveAfter(unknown, addRow, {}), {
+      ...empty, 'issue-repair': { pi: { model: 'openai/edited' } }
+    })
+  }
+  assert.equal(await saveAfter(undefined, addRow, { 'local-dev': null }), undefined)
+  assert.match(String(internal.state.errorNotice), /必须是对象/)
+
+  // A linked worktree matches by slug; a malformed container must not open as empty and save as a clear.
+  snapshot.repository = 'owner/agent-pages'
+  for (const launch of [null, [], { 'issue-repair': null }, { 'issue-repair': [] }]) {
+    writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+      orca: { default_agent: 'pi', work_type_launch: launch },
+      repositories: [{ repository: 'owner/agent-pages', repo_path: join(sandboxRoot, 'main-checkout') }]
+    }))
+    internal.state.modal = { type: 'none' }
+    internal.state.errorNotice = null
+    send('/agent\r')
+    assert.equal(internal.state.modal.type, 'none')
+    assert.match(String(internal.state.errorNotice), /必须是对象/)
+  }
+})
+
+test('console launches read work-type, general, then agent-default settings on every launch', async () => {
+  const root = mkdtempSync(join(sandboxRoot, 'launch-settings-'))
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const stateDir = join(sandboxRoot, 'state', 'launch-settings')
+  const lockPath = join(root, '.git', 'autopilot-local-dev.lock.json')
+  const launches: string[][] = []
+  let launchExit = 0
+  const runner: CommandRunner = async (cmd, args) => {
+    if (cmd === 'git' && args.includes('--git-common-dir')) return { exitCode: 0, stdout: '.git\n', stderr: '' }
+    if (cmd === 'orca' && args[1] === 'launch') {
+      launches.push(args.slice(args.indexOf('--agent') + 2, args.indexOf('--worktree')))
+      return { exitCode: launchExit, stdout: '{}', stderr: launchExit ? 'unknown model' : '' }
+    }
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  const submit = (mode: 'handoff' | 'local') => submitIssueFromTui({
+    repoPath: root, repository: null, autopilotInstalled: existsSync(stateDir), defaultAgent: 'pi', mode, kind: 'bug',
+    title: 'launch settings', pendingHandoffs: new Map<string, PendingHandoff>(), runner
+  })
+  const entries = {
+    'issue-handoff': () => submit('handoff'),
+    'local-dev': () => submit('local'),
+    'branch-sync': () => syncDivergedBranchFromTui({
+      repoPath: root, defaultAgent: 'pi', runner,
+      syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: true, dirty: false }
+    })
+  }
+  const configure = (orca: unknown) => {
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({ orca, repositories: [{ repo_path: root }] }))
+  }
+  const general = { pi: { model: 'openai/general', effort: 'low' } }
+  const override = { pi: { model: 'openai/own' } }
+
+  for (const [type, launch] of Object.entries(entries)) {
+    launches.length = 0
+    rmSync(stateDir, { recursive: true, force: true })
+    await launch()
+    configure({})
+    await launch()
+    configure({ agent_launch: general })
+    await launch()
+    configure({ agent_launch: general, work_type_launch: { [type]: override } })
+    await launch()
+    configure({ work_type_launch: { [type]: { pi: { model: 'openai/own', effort: 'high' } } } })
+    await launch()
+    configure({ agent_launch: general, work_type_launch: { 'issue-repair': override, [type]: { codex: { model: 'x' } } } })
+    await launch()
+    assert.deepEqual(launches, [
+      [],
+      [],
+      ['--model', 'openai/general', '--effort', 'low'],
+      ['--model', 'openai/own'],
+      ['--model', 'openai/own', '--effort', 'high'],
+      ['--model', 'openai/general', '--effort', 'low']
+    ], type)
+
+    // A rejected model surfaces the error and never falls back to another model.
+    configure({ agent_launch: general, work_type_launch: { [type]: override } })
+    launches.length = 0
+    launchExit = 1
+    await assert.rejects(launch(), /unknown model/)
+    launchExit = 0
+    assert.deepEqual(launches, [['--model', 'openai/own']])
+
+    configure({ agent_launch: general, work_type_launch: { [type]: { pi: { effort: 'high' } } } })
+    launches.length = 0
+    await assert.rejects(launch(), /缺少模型/)
+    configure({ agent_launch: general, work_type_launch: { typo: override } })
+    await assert.rejects(launch(), /未知的工作类型：typo/)
+    configure({ agent_launch: general, work_type_launch: { '': {} } })
+    await assert.rejects(launch(), /未知的工作类型/)
+    configure({ work_type_launch: { [type]: { pi: { model: 'openai/own', effort: '' } } } })
+    await assert.rejects(launch(), /effort 无效/)
+    for (const [value, message] of [
+      [null, /必须是对象/],
+      [[], /必须是对象/],
+      [{ [type]: { pi: { model: 'model-without-provider' } } }, /provider\/id/],
+      [{ [type]: { pi: { model: 'openai/own', effort: 'bogus' } } }, /effort 无效/]
+    ] as const) {
+      configure({ agent_launch: general, work_type_launch: value })
+      await assert.rejects(launch(), message)
+    }
+    configure({ agent_launch: { pi: { model: 'model-without-provider' } } })
+    await assert.rejects(launch(), /agent_launch\.pi\.model/)
+    assert.deepEqual(launches, [])
+    assert.equal(existsSync(lockPath), false)
+  }
+})
+
 test('loadBoardSnapshot surfaces handoff unexpected exit, handoff stall, and system-alert rendering', async () => {
   const repoPath = join(sandboxRoot, 'demo-fallback-repo')
   const nowMs = Date.parse('2026-11-26T17:30:00Z')
@@ -1459,10 +1767,15 @@ test('renderTui positions native cursor in reply modal and hides cursor in non-e
   const settingsState = makeBaseState('')
   settingsState.modal = {
     type: 'settings',
+    page: 'general',
     defaultAgent: 'codex',
     allowedAgents: ['codex', 'claude'],
     agentIds: ['codex', 'claude'],
     agentLaunch: {},
+    workTypeLaunch: {
+      'issue-repair': {}, 'pr-conflict': {}, 'issue-handoff': {}, 'local-dev': {}, 'branch-sync': {}
+    },
+    loadedWorkTypeLaunch: {},
     modelInput: null,
     modelPicker: null,
     cursor: 0,

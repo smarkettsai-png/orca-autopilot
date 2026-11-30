@@ -13,6 +13,44 @@ It creates the missing `agent-ready` GitHub label, a repository-specific state d
 
 `--agent` is the repository default. Each `--allow-agent ID` adds an agent that an Issue may select with one `agent:ID` label. No agent label uses the default; exactly one label overrides it; conflicting, disallowed, or unavailable choices stop visibly at `needs-human`. When the selected agent is `pi`, by default or through `agent:pi`, the repair task spec starts with an instruction to apply `/skill:dynamic-work-flow-guide` before any task action; the rest of the spec is unchanged, and other agents receive it as before. The instruction asks for the skill; it does not guarantee that the skill is installed in the Pi environment.
 
+## Model and effort
+
+Two optional fields under `orca` set the model and effort that Autopilot passes to Orca as `--model` and `--effort`:
+
+- `agent_launch` holds the general setting of each agent: `{ <agent>: { "model": "...", "effort": "..." } }`.
+- `work_type_launch` holds the override of each agent in one work type: `{ <work type>: { <agent>: { "model": "...", "effort": "..." } } }`.
+
+```json
+"work_type_launch": {
+  "issue-handoff": {
+    "pi": { "model": "provider/model-id", "effort": "high" }
+  }
+}
+```
+
+| Work type | Agent launch |
+| --- | --- |
+| `issue-repair` | Issue repair in `standard` and `lite` mode, including retries |
+| `pr-conflict` | PR conflict resolution |
+| `issue-handoff` | Issue writing from the console (`/handoff`) |
+| `local-dev` | Local direct edit from the console (`/local`) |
+| `branch-sync` | Branch sync from the console, when it starts an agent |
+
+Each launch uses the first setting that exists: the override, the general setting, then the agent's own default, which passes neither flag. An override replaces the general setting as a whole. When an override has no `effort`, Autopilot does not pass `--effort`. Console launches read the configuration each time. Saving does not change an agent that is already running. If the model cannot start, the launch fails; Autopilot does not try another model.
+
+`model` is required and `effort` is optional. For `pi`, `model` uses the `provider/id` format and `effort` is `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. An unknown work type is a configuration error.
+
+`install` sets these fields with repeatable flags:
+
+| Field | Set | Clear |
+| --- | --- | --- |
+| `agent_launch` | `--agent-model AGENT=MODEL`, `--agent-effort AGENT=LEVEL` | `--clear-agent-launch` |
+| `work_type_launch` | `--work-type-model TYPE:AGENT=MODEL`, `--work-type-effort TYPE:AGENT=LEVEL` | `--clear-work-type-launch` |
+
+The model and effort flags replace the whole field. Without flags for a field, `install` keeps its current value. A clear flag cannot be combined with the model or effort flags of the same field. The two fields do not affect each other. If you reinstall with a version that does not support `work_type_launch`, the installer drops the field.
+
+## Configuration file
+
 Version 3 has this shape:
 
 ```json

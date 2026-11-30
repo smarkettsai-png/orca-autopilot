@@ -29,6 +29,7 @@ import {
   syncBundledSkillsAndCli
 } from './board-data'
 import { parseRepositorySlug } from './issue-input'
+import type { AgentLaunchConfig, WorkTypeLaunchConfig } from './protocol'
 import { fakeOrcaRunner } from './test-support/fake-orca'
 
 test('parseGithubRepoFromRemote handles SSH and HTTPS GitHub URLs', () => {
@@ -413,7 +414,8 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
         orca: {
           default_agent: 'codex',
           allowed_agents: ['codex', 'claude'],
-          agent_launch: { pi: { model: 'openai/gpt-5', effort: 'off' } }
+          agent_launch: { pi: { model: 'openai/gpt-5', effort: 'off' } },
+          work_type_launch: { 'local-dev': { pi: { model: 'openai/local' } } }
         },
         repositories: [
           {
@@ -430,6 +432,7 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
     assert.equal(found?.defaultAgent, 'codex')
     assert.deepEqual(found?.allowedAgents, ['codex', 'claude'])
     assert.deepEqual(found?.agentLaunch, { pi: { model: 'openai/gpt-5', effort: 'off' } })
+    assert.deepEqual(found?.workTypeLaunch, { 'local-dev': { pi: { model: 'openai/local' } } })
     assert.equal(found?.publication, 'pr-only')
     assert.equal(found?.requireCi, false)
 
@@ -481,6 +484,54 @@ test('findAutopilotConfigForRepo reads agent and policy settings and buildAutopi
     assert.deepEqual(buildAutopilotInstallArgs({ ...settings, agentLaunch: {} }).slice(6), [
       '--clear-agent-launch'
     ])
+    assert.deepEqual(
+      buildAutopilotInstallArgs({
+        ...settings,
+        workTypeLaunch: {
+          ...found?.workTypeLaunch,
+          'issue-handoff': {},
+          'branch-sync': { codex: { model: 'gpt-5', effort: 'high' } }
+        }
+      }).slice(6),
+      [
+        '--work-type-model', 'local-dev:pi=openai/local',
+        '--work-type-model', 'branch-sync:codex=gpt-5', '--work-type-effort', 'branch-sync:codex=high'
+      ]
+    )
+    assert.deepEqual(buildAutopilotInstallArgs({ ...settings, workTypeLaunch: { 'local-dev': {} } }).slice(6), [
+      '--clear-work-type-launch'
+    ])
+    for (const [value, message] of [
+      [{ typo: {} }, /未知的工作类型/],
+      [{ '': {} }, /未知的工作类型/],
+      [{ 'local-dev': { codex: { effort: 'high' } } }, /缺少模型/],
+      [{ 'local-dev': { pi: { model: 'openai/gpt-5', effort: '' } } }, /effort 无效/],
+      [{ 'local-dev': { pi: { model: 'openai/gpt-5', effort: 'bogus' } } }, /effort 无效/],
+      [{ 'local-dev': { pi: { model: 'gpt-5' } } }, /provider\/id/],
+      [{ 'local-dev': { pi: { model: 'openai/gpt\u0085' } } }, /provider\/id/],
+      [{ 'local-dev': [] }, /必须是对象/],
+      [[], /必须是对象/]
+    ] as const) {
+      assert.throws(
+        () => buildAutopilotInstallArgs({ ...settings, workTypeLaunch: value as unknown as WorkTypeLaunchConfig }),
+        message
+      )
+    }
+    assert.deepEqual(
+      buildAutopilotInstallArgs({
+        ...settings,
+        workTypeLaunch: {
+          'branch-sync': { pi: { model: 'openai/sync', target: 'issue-repair:pi' } }
+        } as unknown as WorkTypeLaunchConfig
+      }).slice(6),
+      ['--work-type-model', 'branch-sync:pi=openai/sync']
+    )
+    for (const launch of [{ codex: { effort: 'high' } }, { pi: { model: 'openai/gpt-5', effort: '' } }]) {
+      assert.throws(
+        () => buildAutopilotInstallArgs({ ...settings, agentLaunch: launch as unknown as AgentLaunchConfig }),
+        /agent_launch\./
+      )
+    }
 
     const liteArgs = buildAutopilotInstallArgs({
       adminScript: '/opt/autopilot_admin.py',

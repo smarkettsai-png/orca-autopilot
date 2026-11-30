@@ -4,8 +4,16 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
-import { findAutopilotConfigForRepo } from '../board-data'
-import type { IssueKind, NeedsYouItem, SubmitMode } from '../protocol'
+import { findAutopilotConfigForRepo, hasWorkTypeContainers, mergeWorkTypeEdits } from '../board-data'
+import {
+  AGENT_EFFORTS,
+  WORK_TYPES,
+  type AgentLaunchConfig,
+  type IssueKind,
+  type NeedsYouItem,
+  type SubmitMode,
+  type WorkType
+} from '../protocol'
 import {
   appendInlineAttachment,
   backspaceWithInlineAttachments,
@@ -44,16 +52,17 @@ import {
   nextSubmitMode,
   renderTui,
   resolveSelectedMainRowAction,
+  SETTINGS_PAGES,
   type TuiState
 } from './render'
 import { ANSI, type CursorPosition, type ScreenBuffer } from './screen'
 
 const POLL_INTERVAL_MS = 12_000
-const AGENT_EFFORTS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
   writeOutput?: (chunk: string) => void
+  saveAgentConfig?: typeof saveAgentConfig
   title?: string
   setTerminalTitle?: (title: string) => Promise<boolean> | boolean
 }
@@ -93,6 +102,7 @@ export class IssueBoardTui {
   private readonly targetPath: string
   private readonly openUrl: (url: string) => Promise<void> | void
   private readonly writeOutput: (chunk: string) => void
+  private readonly saveAgentConfig: typeof saveAgentConfig
   private readonly setTerminalTitle: (title: string) => Promise<boolean> | boolean
   private customTitle: string | null
   private currentTerminalTitle = ''
@@ -112,6 +122,7 @@ export class IssueBoardTui {
   constructor(targetPath: string, options?: IssueBoardTuiOptions) {
     this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
+    this.saveAgentConfig = options?.saveAgentConfig ?? saveAgentConfig
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
     })
@@ -385,20 +396,39 @@ export class IssueBoardTui {
 
   private openSettingsModal() {
     const snap = this.state.snapshot
-    const config = findAutopilotConfigForRepo(snap?.repoPath || this.targetPath, snap?.repository ?? null)
+    // A linked worktree needs the slug to find its config; a blank modal would save as a clear.
+    if (!snap) {
+      this.showError('看板仍在加载，请稍后再试')
+      return
+    }
+    const config = findAutopilotConfigForRepo(snap.repoPath || this.targetPath, snap.repository)
+    // The pages are rebuilt below, so a malformed container would open as empty and save as a clear.
+    if (!hasWorkTypeContainers(config?.workTypeLaunch)) {
+      this.showError('work_type_launch 及各工作类型必须是对象')
+      return
+    }
     const def = config?.defaultAgent || snap?.defaultAgent || snap?.preferredAgent || 'codex'
     const allowed = Array.from(new Set([def, ...(config?.allowedAgents ?? snap?.allowedAgents ?? [])]))
     const agentLaunch = config?.agentLaunch ?? {}
+    // Unknown types stay so the save rejects them instead of dropping them.
+    const types = [...WORK_TYPES, ...Object.keys(config?.workTypeLaunch ?? {}) as WorkType[]]
+    const workTypeLaunch = Object.fromEntries(
+      types.map((type) => [type, Object.assign(Object.create(null), config?.workTypeLaunch?.[type])])
+    ) as Record<WorkType, AgentLaunchConfig>
     this.state.modal = {
       type: 'settings',
+      page: 'general',
       defaultAgent: def,
       allowedAgents: allowed,
       agentIds: Array.from(new Set([
         ...(snap?.installedAgents ?? []).map((agent) => agent.id),
         ...allowed,
-        ...Object.keys(agentLaunch)
+        ...Object.keys(agentLaunch),
+        ...Object.values(workTypeLaunch).flatMap((launches) => Object.keys(launches))
       ])),
       agentLaunch: Object.assign(Object.create(null), agentLaunch),
+      workTypeLaunch,
+      loadedWorkTypeLaunch: config?.workTypeLaunch ?? {},
       modelInput: null,
       modelPicker: null,
       cursor: 0,
@@ -680,8 +710,10 @@ export class IssueBoardTui {
         if (!id) return
         if (modal.cursor === idx && modal.defaultAgent === id) return
         modal.cursor = idx
-        modal.defaultAgent = id
-        if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
+        if (modal.page === 'general') {
+          modal.defaultAgent = id
+          if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
+        }
         this.render()
         return
       }
@@ -895,11 +927,12 @@ export class IssueBoardTui {
 
     if (modal.type === 'settings' && (modal.modelInput || modal.modelPicker)) {
       const { modelInput, modelPicker } = modal
+      const launches = modal.page === 'general' ? modal.agentLaunch : modal.workTypeLaunch[modal.page]
       if (ev.type === 'key' && ev.key === 'enter') {
         const agent = modelInput?.agent ?? 'pi'
         const model = modelPicker ? modelPicker.models[modelPicker.cursor] : modelInput?.text.trim()
-        if (model) modal.agentLaunch[agent] = { ...modal.agentLaunch[agent], model }
-        else delete modal.agentLaunch[agent]
+        if (model) launches[agent] = { ...launches[agent], model }
+        else delete launches[agent]
         modal.modelInput = null
         modal.modelPicker = null
       } else if (ev.type === 'key' && ev.key === 'escape') {
@@ -933,15 +966,21 @@ export class IssueBoardTui {
     if (modal.type === 'settings') {
       if (modal.saving) return
       const id = modal.agentIds[modal.cursor]
+      const general = modal.page === 'general'
+      const launches = modal.page === 'general' ? modal.agentLaunch : modal.workTypeLaunch[modal.page]
       if (ev.type === 'key') {
-        if (ev.key === 'up') {
+        if (ev.key === 'tab') {
+          const step = ev.shift ? SETTINGS_PAGES.length - 1 : 1
+          modal.page = SETTINGS_PAGES[(SETTINGS_PAGES.indexOf(modal.page) + step) % SETTINGS_PAGES.length]
+          this.render()
+        } else if (ev.key === 'up') {
           modal.cursor = Math.max(0, modal.cursor - 1)
           this.render()
         } else if (ev.key === 'down') {
           modal.cursor = Math.min(Math.max(0, modal.agentIds.length - 1), modal.cursor + 1)
           this.render()
         } else if (ev.key === 'enter') {
-          if (id) {
+          if (id && general) {
             modal.defaultAgent = id
             if (!modal.allowedAgents.includes(id)) modal.allowedAgents.push(id)
             this.render()
@@ -951,25 +990,27 @@ export class IssueBoardTui {
         }
       } else if (ev.type === 'text' && id) {
         const key = ev.text.toLowerCase()
-        const launch = modal.agentLaunch[id]
+        const own = launches[id]
+        const effectiveModel = (own ?? modal.agentLaunch[id])?.model
         if (key === 'm') {
           const piModels = this.state.snapshot?.piModels
-          const currentModel = launch?.model ?? ''
+          const currentModel = own?.model ?? ''
           if (id === 'pi' && piModels) {
-            const models = [...new Set(['', ...piModels, currentModel])]
+            const models = [...new Set(['', ...piModels, effectiveModel ?? ''])]
             modal.modelPicker = { models, cursor: models.indexOf(currentModel) }
           } else {
             modal.modelInput = { agent: id, text: currentModel }
           }
         } else if (key === 'e') {
-          if (!launch?.model) {
+          if (!effectiveModel) {
             this.showError('请先设置模型，再选择 Effort')
             return
           }
-          const index = AGENT_EFFORTS.indexOf(launch.effort ?? '')
+          // An inherited row contributes its model only, never its effort.
+          const index = AGENT_EFFORTS.indexOf(own?.effort ?? '')
           const effort = AGENT_EFFORTS[(index + 1) % AGENT_EFFORTS.length]
-          modal.agentLaunch[id] = effort ? { model: launch.model, effort } : { model: launch.model }
-        } else if (key === ' ' && id !== modal.defaultAgent) {
+          launches[id] = effort ? { model: effectiveModel, effort } : { model: effectiveModel }
+        } else if (key === ' ' && general && id !== modal.defaultAgent) {
           if (modal.allowedAgents.includes(id)) {
             modal.allowedAgents = modal.allowedAgents.filter((a) => a !== id)
           } else {
@@ -1144,7 +1185,8 @@ export class IssueBoardTui {
       await syncDivergedBranchFromTui({
         repoPath,
         syncBranch: item.syncBranch,
-        defaultAgent: snap?.defaultAgent ?? snap?.preferredAgent ?? null
+        defaultAgent: snap?.defaultAgent ?? snap?.preferredAgent ?? null,
+        repository: snap?.repository ?? null
       })
       void this.refresh(true)
     } catch (err) {
@@ -1171,7 +1213,7 @@ export class IssueBoardTui {
     this.state.loading = true
     this.render()
     try {
-      await saveAgentConfig({
+      await this.saveAgentConfig({
         repoPath,
         defaultAgent: agent,
         allowedAgents,
@@ -1198,7 +1240,7 @@ export class IssueBoardTui {
     this.state.loading = true
     this.render()
     try {
-      await saveAgentConfig({
+      await this.saveAgentConfig({
         repoPath,
         defaultAgent: agent,
         allowedAgents
@@ -1238,11 +1280,13 @@ export class IssueBoardTui {
     modal.saving = true
     this.render()
     try {
-      await saveAgentConfig({
+      const current = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
+      await this.saveAgentConfig({
         repoPath,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
-        agentLaunch: modal.agentLaunch
+        agentLaunch: modal.agentLaunch,
+        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current)
       })
       this.state.modal = { type: 'none' }
       this.render()

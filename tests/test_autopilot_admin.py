@@ -1111,6 +1111,118 @@ class AutopilotAdminTests(unittest.TestCase):
         self.assertNotIn("--host", creates[0]["argv"])
         self.assertNotIn("--environment", creates[0]["argv"])
 
+    def test_install_keeps_replaces_and_clears_work_type_launch(self) -> None:
+        fake = self.fake_orca()
+        metadata = {"id": "R_one", "nameWithOwner": "owner/repo"}
+        auth = subprocess.CompletedProcess([], 0, "owner\n", "")
+        real_command = ADMIN.command
+
+        def fake_auth(argv: list[str], *args: Any, **kwargs: Any) -> Any:
+            if argv[:3] == ["gh", "api", "user"]:
+                return auth
+            return real_command(argv, *args, **kwargs)
+
+        general = {"pi": {"model": "openai/gpt-5"}}
+        overrides = {
+            "issue-handoff": {"pi": {"model": "openai/a:b=c", "effort": "high"}},
+            "local-dev": {"codex": {"model": "gpt-5"}},
+        }
+        replaced = {"branch-sync": {"pi": {"model": "openai/sync"}}}
+        cases: list[tuple[list[str], Any, Any]] = [
+            (["--agent-model", "pi=openai/gpt-5"], general, None),
+            (
+                [
+                    "--work-type-model",
+                    "issue-handoff:pi=openai/a:b=c",
+                    "--work-type-effort",
+                    "issue-handoff:pi=high",
+                    "--work-type-model",
+                    "local-dev:codex=gpt-5",
+                ],
+                general,
+                overrides,
+            ),
+            ([], general, overrides),
+            (["--worker-mode", "lite"], general, overrides),
+            (["--clear-agent-launch"], {}, overrides),
+            (["--agent-model", "pi=openai/gpt-5"], general, overrides),
+            (["--work-type-model", "branch-sync:pi=openai/sync"], general, replaced),
+            (["--clear-work-type-launch"], general, {}),
+        ]
+        rejected = [
+            ["--work-type-model", "review:pi=openai/gpt-5"],
+            ["--work-type-model", "pi=openai/gpt-5"],
+            ["--work-type-model", "local-dev:=openai/gpt-5"],
+            ["--work-type-model", "local-dev:pi="],
+            ["--work-type-model", "local-dev:pi=gpt-5"],
+            ["--work-type-effort", "local-dev:pi=high"],
+            [
+                "--work-type-model",
+                "local-dev:pi=openai/gpt-5",
+                "--work-type-effort",
+                "local-dev:pi=extra",
+            ],
+            [
+                "--clear-work-type-launch",
+                "--work-type-model",
+                "local-dev:pi=openai/gpt-5",
+            ],
+        ]
+
+        def run(flags: list[str]) -> int:
+            argv = [
+                "autopilot_admin.py",
+                "install",
+                "--repo-path",
+                str(self.repo),
+                "--allow-agent",
+                "pi",
+                "--disabled",
+                *flags,
+            ]
+            with (
+                mock.patch.object(ADMIN.sys, "argv", argv),
+                mock.patch("builtins.print"),
+            ):
+                return ADMIN.main()
+
+        with (
+            self.fake_transport(fake),
+            mock.patch.dict(os.environ, {"ORCA_CLI_COMMAND": fake.cli}),
+            mock.patch.object(ADMIN, "command", side_effect=fake_auth),
+            mock.patch.object(ADMIN, "repository_metadata", return_value=metadata),
+            mock.patch.object(ADMIN, "ensure_label", return_value=False),
+        ):
+            config_path = Path(ADMIN.build_paths(metadata["id"])["config"])
+            for flags, agent_launch, work_type_launch in cases:
+                with self.subTest(flags=flags):
+                    self.assertEqual(0, run(flags))
+                    config = json.loads(config_path.read_text(encoding="utf-8"))
+                    orca = config["orca"]
+                    self.assertEqual(agent_launch, orca["agent_launch"])
+                    self.assertEqual(work_type_launch, orca.get("work_type_launch"))
+            before = config_path.read_bytes()
+            for flags in rejected:
+                with self.subTest(flags=flags):
+                    calls = len(fake.calls())
+                    self.assertNotEqual(0, run(flags))
+                    self.assertEqual(before, config_path.read_bytes())
+                    self.assertEqual(calls, len(fake.calls()))
+            config = json.loads(before)
+            for retained in ({"review": general}, None):
+                config["orca"]["work_type_launch"] = retained
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+                calls = len(fake.calls())
+                self.assertNotEqual(0, run(["--worker-mode", "lite"]))
+                self.assertEqual(calls, len(fake.calls()))
+            self.assertEqual(0, run(["--clear-work-type-launch"]))
+            config["orca"]["work_type_launch"] = {}
+            config["orca"]["agent_launch"] = {"pi": {"model": "without-provider"}}
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            calls = len(fake.calls())
+            self.assertNotEqual(0, run([]))
+            self.assertEqual(calls, len(fake.calls()))
+
     def test_doctor_cli_returns_nonzero_for_unhealthy_result(self) -> None:
         with (
             mock.patch.object(
