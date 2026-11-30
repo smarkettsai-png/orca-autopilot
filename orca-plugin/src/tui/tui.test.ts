@@ -1347,6 +1347,26 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
   assert.equal(settings().defaultAgent, 'codex')
   assert.deepEqual(settings().allowedAgents, ['pi', 'codex'])
 
+  // Nothing loaded means nothing to clear; clearing loaded overrides still sends the empty pages.
+  for (const [launch, expected] of [
+    [undefined, undefined],
+    [{ 'issue-repair': { pi: { model: 'openai/repair' } } }, 'sent']
+  ] as const) {
+    writeFileSync(join(stateDir, 'autopilot.json'), JSON.stringify({
+      orca: { default_agent: 'pi', work_type_launch: launch },
+      repositories: [{ repo_path: repoPath }]
+    }))
+    internal.state.modal = { type: 'none' }
+    send('/agent\r')
+    settings().workTypeLaunch['issue-repair'] = {}
+    saved.length = 0
+    send('\x13')
+    await new Promise((done) => setImmediate(done))
+    const sent: unknown = (saved[0] as unknown[])[1]
+    if (expected) assert.deepEqual((sent as Record<string, unknown>)['issue-repair'], {})
+    else assert.equal(sent, null)
+  }
+
   // A linked worktree matches by slug; a malformed container must not open as empty and save as a clear.
   snapshot.repository = 'owner/agent-pages'
   for (const launch of [null, [], { 'issue-repair': null }, { 'issue-repair': [] }]) {

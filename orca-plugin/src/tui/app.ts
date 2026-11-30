@@ -1276,6 +1276,9 @@ export class IssueBoardTui {
     const modal = this.state.modal
     if (modal.type !== 'settings' || modal.saving || modal.modelInput || modal.modelPicker) return
     const repoPath = this.state.snapshot?.repoPath || this.targetPath
+    // Without loaded overrides there is nothing to clear, so empty pages leave the installed value alone.
+    const loaded = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
+    const hasOverrides = Object.values(modal.workTypeLaunch).some((launches) => Object.keys(launches).length > 0)
     modal.saving = true
     this.render()
     try {
@@ -1284,7 +1287,7 @@ export class IssueBoardTui {
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
         agentLaunch: modal.agentLaunch,
-        workTypeLaunch: modal.workTypeLaunch
+        workTypeLaunch: loaded || hasOverrides ? modal.workTypeLaunch : undefined
       })
       this.state.modal = { type: 'none' }
       this.render()
