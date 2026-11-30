@@ -31,6 +31,8 @@ LOGGER = logging.getLogger(__name__)
 COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 LEDGER_VERSION = 5
 COMMAND_TIMEOUT_SECONDS = 120
+# Orca can misread a busy terminal as a prompt, so waiting cannot pause limits forever.
+MAX_HUMAN_WAIT_SECONDS = 24 * 3600
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 RECEIPT = re.compile(r"(?m)^[ \t]*AUTOPILOT_RESULT: (\{[^\r\n]+\})[ \t]*$")
@@ -459,6 +461,18 @@ class Ledger:
             )
         elif row[0] != str(LEDGER_VERSION):
             raise WatcherError(f"unsupported ledger schema version: {row[0]}")
+        # Same schema version: an older runtime ignores these, so rolling back works.
+        columns = {
+            item[1] for item in self.connection.execute("PRAGMA table_info(attempts)")
+        }
+        if "waiting_since" not in columns:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN waiting_since TEXT"
+            )
+        if "waited_seconds" not in columns:
+            self.connection.execute(
+                "ALTER TABLE attempts ADD COLUMN waited_seconds REAL NOT NULL DEFAULT 0"
+            )
 
     def _migrate_v1(self) -> None:
         for row in self.connection.execute(
@@ -875,6 +889,41 @@ class Ledger:
                 )
             if cursor.rowcount:
                 self._event(node_id, "heartbeat", {"attempt": attempt, "at": timestamp})
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def begin_human_wait(self, node_id: str, attempt: int, at: dt.datetime) -> None:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                "UPDATE attempts SET waiting_since=? WHERE node_id=? AND "
+                "attempt_number=? AND status='running'",
+                (iso(at), node_id, attempt),
+            )
+            self._event(node_id, "human_wait_started", {"attempt": attempt})
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def end_human_wait(
+        self, node_id: str, attempt: int, at: dt.datetime, waited: float
+    ) -> None:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                "UPDATE attempts SET waiting_since=NULL, waited_seconds=?, "
+                "last_heartbeat=? WHERE node_id=? AND attempt_number=? AND "
+                "status='running'",
+                (waited, iso(at), node_id, attempt),
+            )
+            self._event(
+                node_id,
+                "human_wait_ended",
+                {"attempt": attempt, "waited_seconds": waited},
+            )
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -1957,6 +2006,12 @@ def cleanup_attempt(
     if orca_worktree_id and orca_cli:
         if not worktree.exists() and not branch_exists:
             return
+        busy = busy_terminal(attempt, orca_cli)
+        if busy:
+            raise WatcherError(
+                f"Orca terminal {busy} is working in this worktree again; wait for it "
+                "to finish or close it first"
+            )
         orca_call(
             {"orca": {"cli": orca_cli}},
             "worktree",
@@ -2174,9 +2229,9 @@ def recover_receipt_from_repair_ledger(
     repository: dict[str, Any] | None,
     attempt: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Recover a verified success receipt from the durable repair ledger when
-    a completed worker's terminal output was unavailable, truncated, or raced
-    against `worker_done`. The recovered receipt still passes `validate_attempt`.
+    """Recover a receipt from the durable repair ledger when a completed worker's
+    terminal output was unavailable, truncated, or raced against `worker_done`. A
+    recovered success still passes `validate_attempt`; BLOCKED only yields needs-human.
     """
     if repository is None:
         return None
@@ -2192,6 +2247,23 @@ def recover_receipt_from_repair_ledger(
         state = repair_run_state(repository["repo_path"], str(run_id))
     except WatcherError:
         return None
+    if state.get("state") == "BLOCKED":
+        events = state.get("events")
+        note = next(
+            (
+                item.get("note")
+                for item in reversed(events if isinstance(events, list) else [])
+                if isinstance(item, dict) and item.get("next_state") == "BLOCKED"
+            ),
+            None,
+        )
+        return {
+            "status": "needs-human",
+            "summary": note or "repair ledger is BLOCKED and needs a human decision",
+            "run_id": str(run_id),
+            "worktree_path": str(worktree_path),
+            "branch": str(branch),
+        }
     if state.get("state") not in {"REVIEW", "AWAIT_PUBLICATION_APPROVAL"}:
         return None
     base_sha = state.get("base_sha")
@@ -3056,6 +3128,84 @@ def worker_state(value: dict[str, Any]) -> str:
     if states.intersection({"succeeded", "completed", "settled"}):
         return "completed"
     return "running"
+
+
+def worker_activity(show: dict[str, Any]) -> str | None:
+    """What the agent in a worker's terminal is doing, or None when Orca cannot say."""
+    value = nested_value(
+        show, ("result", "activity"), ("result", "projection", "stage", "activity")
+    )
+    if not isinstance(value, str) or value == "unknown":
+        return None
+    return "idle" if value == "done" else value
+
+
+def worker_exited(show: dict[str, Any]) -> bool:
+    value = nested_value(
+        show,
+        ("result", "projection", "liveness", "verdict"),
+        ("result", "liveness"),
+    )
+    return isinstance(value, str) and value.startswith("exited")
+
+
+def worker_waiting(show: dict[str, Any]) -> bool | None:
+    """Whether an unsettled worker waits for a human; None when Orca cannot say."""
+    if worker_exited(show):
+        return False
+    wait = nested_value(
+        show, ("result", "waitingOnHuman"), ("result", "observation", "agentWait")
+    )
+    attention = nested_value(
+        show,
+        ("result", "attention"),
+        ("result", "projection", "attention", "categories"),
+    )
+    activity = worker_activity(show)
+    if (
+        (wait and wait != "unknown")
+        or (
+            isinstance(attention, list)
+            and {"input", "approval", "guidance"}.intersection(attention)
+        )
+        # Idle without worker_done: the agent ended its turn on a question.
+        or activity in {"idle", "waiting", "blocked", "permission"}
+    ):
+        return True
+    return None if activity is None or wait == "unknown" else False
+
+
+def busy_terminal(attempt: dict[str, Any], orca_cli: str) -> str | None:
+    dispatch_id = attempt.get("orca_dispatch_id")
+    if not dispatch_id:
+        return None
+    try:
+        show = orca_call(
+            {"orca": {"cli": orca_cli}},
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            dispatch_id,
+        )
+    except OrcaCommandError as exc:
+        if nested_value(exc.response, ("error", "code")) != "not_found":
+            raise
+        return None
+    if worker_exited(show) or worker_activity(show) in {None, "idle"}:
+        return None
+    return find_named_string(show, {"terminal", "agentTerminalHandle"}) or dispatch_id
+
+
+def release_idle_worker(config: dict[str, Any], dispatch_id: str) -> None:
+    """Close a finished worker's terminal unless someone started a new turn in it."""
+    try:
+        show = orca_call(
+            config, "orchestration", "worker-show", "--dispatch", dispatch_id
+        )
+    except WatcherError:
+        return
+    if worker_exited(show) or worker_activity(show) == "idle":
+        orca_call(config, "orchestration", "worker-release", "--dispatch", dispatch_id)
 
 
 def valid_pre_merge_timeout(value: object) -> bool:
@@ -4364,9 +4514,27 @@ def reconcile_workers(
             None,
         )
         if state == "running":
+            since = attempt.get("waiting_since")
+            waited = float(attempt.get("waited_seconds") or 0)
+            if since:
+                waited += (current - parse_time(since)).total_seconds()
+            waiting = worker_waiting(show)
+            if waiting is None:
+                waiting = bool(since)
+            if waiting and waited < MAX_HUMAN_WAIT_SECONDS:
+                if not since:
+                    ledger.begin_human_wait(
+                        attempt["node_id"], attempt["attempt_number"], current
+                    )
+                continue
             last_hb_str = attempt.get("last_heartbeat") or attempt.get(
                 "lease_started_at"
             )
+            if since:
+                ledger.end_human_wait(
+                    attempt["node_id"], attempt["attempt_number"], current, waited
+                )
+                last_hb_str = iso(current)
             try:
                 probe = orca_call(
                     config,
@@ -4396,7 +4564,7 @@ def reconcile_workers(
                 pass
             started_str = attempt.get("lease_started_at")
             elapsed = (
-                (current - parse_time(started_str)).total_seconds()
+                (current - parse_time(started_str)).total_seconds() - waited
                 if started_str
                 else 0.0
             )
@@ -4406,9 +4574,11 @@ def reconcile_workers(
                 else elapsed
             )
             timeout_reason: str | None = None
-            if worker_timeout > 0 and elapsed > worker_timeout:
+            # A worker still printing may run over, but spinners also print.
+            limit = worker_timeout * 4 if heartbeat_timeout > 0 else worker_timeout
+            if worker_timeout > 0 and elapsed > limit:
                 timeout_reason = (
-                    f"worker exceeded hard timeout of {worker_timeout}s "
+                    f"worker exceeded hard timeout of {limit}s "
                     f"({int(elapsed)}s elapsed)"
                 )
             elif heartbeat_timeout > 0 and silent > heartbeat_timeout:
@@ -4489,6 +4659,7 @@ def reconcile_workers(
             continue
         receipt = None
         receipt_output = ""
+        worker_mode = config.get("policy", {}).get("worker_mode", "standard")
         last_error = find_named_string(show, {"lastError", "last_error"})
         if state == "failed" and last_error == "agent_prompt_stalled":
             try:
@@ -4538,6 +4709,10 @@ def reconcile_workers(
                     receipt = None
             except WatcherError:
                 receipt = None
+            if receipt is None and worker_mode != "lite":
+                recovered = recover_receipt_from_repair_ledger(repository, attempt)
+                if recovered is not None and recovered["status"] == "needs-human":
+                    receipt = recovered
             if receipt is not None:
                 state = "completed"
         default_fail_summary = (
@@ -4572,7 +4747,6 @@ def reconcile_workers(
                     for item in config["repositories"]
                     if item["repository"] == attempt["repository"]
                 )
-            worker_mode = config.get("policy", {}).get("worker_mode", "standard")
             if receipt is None and worker_mode != "lite":
                 receipt = recover_receipt_from_repair_ledger(repository, attempt)
             status, summary, evidence = verified_receipt(
@@ -4658,7 +4832,9 @@ def reconcile_workers(
                 "--comment",
                 f"{status}: {summary[:180]}",
             )
-        orca_call(config, "orchestration", "worker-release", "--dispatch", dispatch_id)
+        # A human still has to read or answer the others, so their terminal stays.
+        if status not in {"failed", "needs-human", "blocked"}:
+            release_idle_worker(config, dispatch_id)
         completed.append(
             {
                 "url": attempt["url"],

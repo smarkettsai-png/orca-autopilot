@@ -18,6 +18,7 @@ function setup(t: TestContext, fixtures: Fixtures, bunExitCode = 0) {
   const notifications: Parameters<WorkerHostMethods['notifications.show']>[0][] = []
   const statusUpdates: Parameters<WorkerHostMethods['statusBar.update']>[0][] = []
   const events = new Map<Event, () => Promise<void>>()
+  const agents: Awaited<ReturnType<WorkerHostMethods['agents.list']>>['agents'] = []
   let open: (() => Promise<string>) | undefined
   const runner = fakeOrcaRunner([
     { cmd: 'bun', args: ['--version'], result: { stdout: '1.4.2', stderr: '', exitCode: bunExitCode } },
@@ -31,7 +32,7 @@ function setup(t: TestContext, fixtures: Fixtures, bunExitCode = 0) {
     'workspace.list': (params) => host.host.call('workspace.list', params),
     'terminal.create': (params) => host.host.call('terminal.create', params),
     'terminal.focus': (params) => host.host.call('terminal.focus', params),
-    'agents.list': async () => ({ agents: [] }),
+    'agents.list': async () => ({ agents: [...agents] }),
     'terminal.read': async () => ({ lines: [] }),
     'notifications.show': async (params) => { notifications.push(params) },
     'statusBar.update': async (params) => { statusUpdates.push(params) }
@@ -64,6 +65,7 @@ function setup(t: TestContext, fixtures: Fixtures, bunExitCode = 0) {
     createCalls: () => host.calls.flatMap((call) => call.method === 'terminal.create' ? [call.params] : []),
     calls: runner.calls,
     gitCalls: () => runner.calls.filter(({ cmd }) => cmd === 'git'),
+    agents,
     notifications,
     statusUpdates
   }
@@ -134,6 +136,22 @@ test('trusted local workspace still refreshes with core.fsmonitor=false', async 
   assert.ok(worker.gitCalls().length > 0)
   assert.ok(worker.gitCalls().every(({ args }) => args[0] === '-c' && args[1] === 'core.fsmonitor=false'))
   assert.equal(worker.statusUpdates.length, 1)
+})
+
+test('a waiting agent notifies once per question, again after it was answered', async (t) => {
+  const worker = setup(t, { workspaceId: local.id, workspaces: [local] })
+  const questions = () => worker.notifications.filter(({ body }) => body === 'Pick a scope').length
+  const agent = { terminalId: 'term-1', state: 'waiting', title: 'Pick a scope' } as (typeof worker.agents)[number]
+  await worker.open()
+  worker.agents.push(agent)
+  await worker.emit('agent.status.changed')
+  await worker.emit('agent.status.changed')
+  assert.equal(questions(), 1)
+  worker.agents.length = 0
+  await worker.emit('agent.status.changed')
+  worker.agents.push(agent)
+  await worker.emit('agent.status.changed')
+  assert.equal(questions(), 2)
 })
 
 test('windows local board command is a quoted string', async (t) => {
