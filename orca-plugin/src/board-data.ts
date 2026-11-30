@@ -281,7 +281,7 @@ export function findAutopilotConfigForRepo(
 
 // install replaces whole fields, so a save needs the config it would replace, or proof there is none.
 export function requireInstallConfig(
-  repoPath: string,
+  repoPath: string | null,
   repository: string | null,
   repositoryId: string | null | undefined
 ): AutopilotConfigInfo | null {

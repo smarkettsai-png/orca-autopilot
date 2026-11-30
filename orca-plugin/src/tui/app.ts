@@ -1225,9 +1225,11 @@ export class IssueBoardTui {
     const snap = this.state.snapshot
     const repoPath = snap?.repoPath || this.targetPath
     const repositoryId = await this.resolveInstallRepositoryId(repoPath)
-    const current = requireInstallConfig(repoPath, snap?.repository ?? null, repositoryId)
-    const source = current?.defaultAgent ? current : snap
-    const defaultAgent = source?.defaultAgent || snap?.preferredAgent || 'codex'
+    // Match by ID only: a path or slug match, or a board for another ID, can hold another repo's agents.
+    const current = requireInstallConfig(null, null, repositoryId)
+    const board = snap?.installRepositoryId === repositoryId ? snap : null
+    const source = current?.defaultAgent ? current : board
+    const defaultAgent = source?.defaultAgent || board?.preferredAgent || 'codex'
     const allowedAgents = source?.allowedAgents?.length ? source.allowedAgents : [defaultAgent]
     return { repoPath, repositoryId, defaultAgent, allowedAgents }
   }

@@ -1688,6 +1688,7 @@ test('a linked worktree uses the config install writes when gh and origin resolv
 
   // A board that is stale or still loading must neither replace the agents on disk nor block a save.
   assert.ok(internal.state.snapshot)
+  const staleBoard = internal.state.snapshot
   for (const snapshot of [{ ...internal.state.snapshot, installRepositoryId: null, defaultAgent: 'codex', allowedAgents: ['codex'] }, null]) {
     internal.state.snapshot = snapshot
     saved.length = 0
@@ -1695,6 +1696,20 @@ test('a linked worktree uses the config install writes when gh and origin resolv
     await internal.handleEnableAutopilot()
     const pick = saved.map((params) => [params.repositoryId, params.defaultAgent, params.allowedAgents])
     assert.deepEqual(pick, [['R_upstream', 'pi', ['pi']], ['R_upstream', 'pi', ['pi']]])
+  }
+  // Another repo's agents, whether from the same checkout path or an older board, must not reach a new repo.
+  mkdirSync(originDir, { recursive: true })
+  writeFileSync(join(originDir, 'autopilot.json'), JSON.stringify({
+    orca: { default_agent: 'pi', allowed_agents: ['pi', 'claude'] }, repositories: [{ repository: 'fork/demo', repo_path: worktree }]
+  }))
+  repositoryId = 'R_new'
+  for (const snapshot of [null, staleBoard]) {
+    internal.state.snapshot = snapshot
+    saved.length = 0
+    await internal.handleToggleWorkerMode('on')
+    await internal.handleEnableAutopilot()
+    const pick = saved.map((params) => [params.repositoryId, params.defaultAgent, params.allowedAgents])
+    assert.deepEqual(pick, [['R_new', 'codex', ['codex']], ['R_new', 'codex', ['codex']]])
   }
   repositoryId = null
   saved.length = 0
