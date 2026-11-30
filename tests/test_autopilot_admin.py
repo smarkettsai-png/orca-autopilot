@@ -1148,8 +1148,11 @@ class AutopilotAdminTests(unittest.TestCase):
             (["--agent-model", "pi=openai/gpt-5"], general, overrides),
             (["--work-type-model", "branch-sync:pi=openai/sync"], general, replaced),
             (["--clear-work-type-launch"], general, {}),
+            (["--expect-repository-id", "R_one"], general, {}),
         ]
         rejected = [
+            ["--expect-repository-id", "R_other", "--clear-agent-launch"],
+            ["--expect-repository-id", "", "--clear-agent-launch"],
             ["--work-type-model", "review:pi=openai/gpt-5"],
             ["--work-type-model", "pi=openai/gpt-5"],
             ["--work-type-model", "local-dev:=openai/gpt-5"],

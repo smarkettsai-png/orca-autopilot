@@ -130,6 +130,8 @@ export type WorkTypeLaunchConfig = Partial<Record<WorkType, AgentLaunchConfig>>
 export type BoardSnapshot = {
   projectName: string
   repository: string | null
+  // The repo install writes to; gh may resolve another one than origin. Null when the lookup failed.
+  installRepositoryId?: string | null
   repoPath: string | null
   autopilotInstalled: boolean
   autopilotRunning: boolean

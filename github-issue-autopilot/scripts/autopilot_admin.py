@@ -1151,6 +1151,7 @@ def install(
     pre_merge_commands: list[str] | None = None,
     require_ci: bool = True,
     worker_mode: str = "standard",
+    expect_repository_id: str | None = None,
 ) -> dict[str, Any]:
     repo = repository_root(repo_path)
     login_result = command(["gh", "api", "user", "--jq", ".login"])
@@ -1158,6 +1159,11 @@ def install(
         raise AdminError("GitHub CLI is not authenticated")
     allowed_agents = list(dict.fromkeys([default_agent, *allowed_agents]))
     metadata = repository_metadata(repo)
+    if expect_repository_id is not None and metadata["id"] != expect_repository_id:
+        raise AdminError(
+            f"gh resolved {metadata['nameWithOwner']}, not the expected repository; "
+            "nothing was changed"
+        )
     paths = build_paths(metadata["id"])
     config_path = Path(paths["config"])
     previous_config = read_config(config_path) if config_path.exists() else {}
@@ -1555,6 +1561,10 @@ def parser() -> argparse.ArgumentParser:
     commands = main.add_subparsers(dest="operation", required=True)
     install_parser = commands.add_parser("install")
     install_parser.add_argument("--repo-path", type=Path, default=Path.cwd())
+    install_parser.add_argument(
+        "--expect-repository-id",
+        help="stop before any change if gh resolves a different repository",
+    )
     install_parser.add_argument("--label", default="agent-ready")
     install_parser.add_argument(
         "--agent", default="codex", help="repository default Orca agent ID"
@@ -1701,6 +1711,7 @@ def main() -> int:
                 pre_merge_commands=args.pre_merge_command,
                 require_ci=not args.no_require_ci,
                 worker_mode=args.worker_mode,
+                expect_repository_id=args.expect_repository_id,
             )
         elif args.operation == "ensure":
             result = ensure_coordinator(args.config)

@@ -4,7 +4,14 @@
 // /agent, /refresh, /quit, etc.), mouse clicks, scroll wheel, and bracketed paste.
 
 import { basename } from 'node:path'
-import { findAutopilotConfigForRepo, hasWorkTypeContainers, mergeWorkTypeEdits } from '../board-data'
+import {
+  type CommandRunner,
+  findAutopilotConfigForRepo,
+  hasWorkTypeContainers,
+  mergeWorkTypeEdits,
+  requireInstallConfig,
+  resolveInstallRepositoryId
+} from '../board-data'
 import {
   AGENT_EFFORTS,
   WORK_TYPES,
@@ -63,6 +70,8 @@ export type IssueBoardTuiOptions = {
   openUrl?: (url: string) => Promise<void> | void
   writeOutput?: (chunk: string) => void
   saveAgentConfig?: typeof saveAgentConfig
+  launchRunner?: CommandRunner
+  resolveInstallRepositoryId?: (repoPath: string) => Promise<string | null>
   title?: string
   setTerminalTitle?: (title: string) => Promise<boolean> | boolean
 }
@@ -103,6 +112,8 @@ export class IssueBoardTui {
   private readonly openUrl: (url: string) => Promise<void> | void
   private readonly writeOutput: (chunk: string) => void
   private readonly saveAgentConfig: typeof saveAgentConfig
+  private readonly launchRunner: CommandRunner | undefined
+  private readonly resolveInstallRepositoryId: (repoPath: string) => Promise<string | null>
   private readonly setTerminalTitle: (title: string) => Promise<boolean> | boolean
   private customTitle: string | null
   private currentTerminalTitle = ''
@@ -123,6 +134,8 @@ export class IssueBoardTui {
     this.targetPath = targetPath
     this.openUrl = options?.openUrl ?? openUrlInBrowser
     this.saveAgentConfig = options?.saveAgentConfig ?? saveAgentConfig
+    this.launchRunner = options?.launchRunner
+    this.resolveInstallRepositoryId = options?.resolveInstallRepositoryId ?? resolveInstallRepositoryId
     this.writeOutput = options?.writeOutput ?? ((chunk: string) => {
       process.stdout.write(chunk)
     })
@@ -401,7 +414,12 @@ export class IssueBoardTui {
       this.showError('看板仍在加载，请稍后再试')
       return
     }
-    const config = findAutopilotConfigForRepo(snap.repoPath || this.targetPath, snap.repository)
+    const config = findAutopilotConfigForRepo(
+      snap.repoPath || this.targetPath,
+      snap.repository,
+      undefined,
+      snap.installRepositoryId
+    )
     // The pages are rebuilt below, so a malformed container would open as empty and save as a clear.
     if (!hasWorkTypeContainers(config?.workTypeLaunch)) {
       this.showError('work_type_launch 及各工作类型必须是对象')
@@ -429,6 +447,7 @@ export class IssueBoardTui {
       agentLaunch: Object.assign(Object.create(null), agentLaunch),
       workTypeLaunch,
       loadedWorkTypeLaunch: config?.workTypeLaunch ?? {},
+      loadedConfigPath: config?.configPath ?? null,
       modelInput: null,
       modelPicker: null,
       cursor: 0,
@@ -1098,6 +1117,7 @@ export class IssueBoardTui {
       await submitIssueFromTui({
         repoPath,
         repository: snap?.repository ?? null,
+        installRepositoryId: snap?.installRepositoryId,
         autopilotInstalled: Boolean(snap?.autopilotInstalled),
         defaultAgent: snap?.defaultAgent ?? null,
         mode: c.mode,
@@ -1107,7 +1127,8 @@ export class IssueBoardTui {
         followUpOf,
         savedAttachments: attachments,
         existingIssueNumbers,
-        pendingHandoffs: this.pendingHandoffs
+        pendingHandoffs: this.pendingHandoffs,
+        runner: this.launchRunner
       })
       c.text = ''
       c.attachments = []
@@ -1186,7 +1207,9 @@ export class IssueBoardTui {
         repoPath,
         syncBranch: item.syncBranch,
         defaultAgent: snap?.defaultAgent ?? snap?.preferredAgent ?? null,
-        repository: snap?.repository ?? null
+        repository: snap?.repository ?? null,
+        installRepositoryId: snap?.installRepositoryId,
+        runner: this.launchRunner
       })
       void this.refresh(true)
     } catch (err) {
@@ -1197,11 +1220,22 @@ export class IssueBoardTui {
     }
   }
 
-  private async handleToggleWorkerMode(arg: string) {
+  // The board may be stale or still loading, so a save takes the agents from the config it replaces.
+  private async currentAgentSettings() {
     const snap = this.state.snapshot
     const repoPath = snap?.repoPath || this.targetPath
-    const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
+    const repositoryId = await this.resolveInstallRepositoryId(repoPath)
+    // Match by ID only: a path or slug match, or a board for another ID, can hold another repo's agents.
+    const current = requireInstallConfig(null, null, repositoryId)
+    const board = snap?.installRepositoryId === repositoryId ? snap : null
+    const source = current?.defaultAgent ? current : board
+    const defaultAgent = source?.defaultAgent || board?.preferredAgent || 'codex'
+    const allowedAgents = source?.allowedAgents?.length ? source.allowedAgents : [defaultAgent]
+    return { repoPath, repositoryId, defaultAgent, allowedAgents }
+  }
+
+  private async handleToggleWorkerMode(arg: string) {
+    const snap = this.state.snapshot
     const lower = arg.trim().toLowerCase()
     let nextMode: 'standard' | 'lite' = snap?.workerMode === 'lite' ? 'standard' : 'lite'
     if (['off', 'standard', 'full', '关闭', '标准'].includes(lower)) {
@@ -1214,9 +1248,7 @@ export class IssueBoardTui {
     this.render()
     try {
       await this.saveAgentConfig({
-        repoPath,
-        defaultAgent: agent,
-        allowedAgents,
+        ...(await this.currentAgentSettings()),
         workerMode: nextMode
       })
       if (nextMode === 'lite' && this.state.composer.mode === 'handoff') {
@@ -1233,18 +1265,10 @@ export class IssueBoardTui {
   }
 
   private async handleEnableAutopilot() {
-    const snap = this.state.snapshot
-    const repoPath = snap?.repoPath || this.targetPath
-    const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
     this.state.loading = true
     this.render()
     try {
-      await this.saveAgentConfig({
-        repoPath,
-        defaultAgent: agent,
-        allowedAgents
-      })
+      await this.saveAgentConfig(await this.currentAgentSettings())
       void this.refresh(true)
     } catch (err) {
       this.state.loading = false
@@ -1280,13 +1304,20 @@ export class IssueBoardTui {
     modal.saving = true
     this.render()
     try {
-      const current = findAutopilotConfigForRepo(repoPath, this.state.snapshot?.repository ?? null)?.workTypeLaunch
+      // Never save over a config the modal did not load.
+      const repositoryId = await this.resolveInstallRepositoryId(repoPath)
+      const current = requireInstallConfig(repoPath, this.state.snapshot?.repository ?? null, repositoryId)
+      if ((current?.configPath ?? null) !== modal.loadedConfigPath) {
+        throw new Error('设置所属的仓库已变化，请刷新后重新打开 /agent')
+      }
       await this.saveAgentConfig({
         repoPath,
+        repositoryId,
         defaultAgent: modal.defaultAgent,
         allowedAgents: modal.allowedAgents,
-        agentLaunch: modal.agentLaunch,
-        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current)
+        // An empty map saves as a clear, so send it only for a config the modal loaded.
+        agentLaunch: modal.loadedConfigPath || Object.keys(modal.agentLaunch).length ? modal.agentLaunch : undefined,
+        workTypeLaunch: mergeWorkTypeEdits(modal.loadedWorkTypeLaunch, modal.workTypeLaunch, current?.workTypeLaunch)
       })
       this.state.modal = { type: 'none' }
       this.render()

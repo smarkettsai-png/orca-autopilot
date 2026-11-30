@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
@@ -28,6 +29,7 @@ import {
   isHandoffSessionTitle,
   looksLikeLocalAttentionNeeded,
   readLocalDevLock,
+  resolveInstallRepositoryId,
   type CommandRunner
 } from '../board-data'
 import {
@@ -43,6 +45,7 @@ import {
   PI_WORKFLOW_PREAMBLE,
   sanitizeTerminalTitle,
   setOrcaTerminalTitle,
+  saveAgentConfig,
   stopAutopilot,
   submitIssueFromTui,
   syncDivergedBranchFromTui,
@@ -1232,6 +1235,7 @@ test('/agent pages edit overrides per work type and keep agent choices on the ge
   const saved: unknown[] = []
   const tui = new IssueBoardTui(repoPath, {
     writeOutput: () => {},
+    resolveInstallRepositoryId: async () => 'R_agent_pages',
     saveAgentConfig: async ({ agentLaunch, workTypeLaunch }) => {
       saved.push(JSON.parse(JSON.stringify([agentLaunch, workTypeLaunch])))
       throw new Error('save rejected')
@@ -1524,6 +1528,258 @@ test('console launches read work-type, general, then agent-default settings on e
   }
 })
 
+test('a linked worktree uses the config install writes when gh and origin resolve different repos', async (t) => {
+  const stateRoot = join(sandboxRoot, 'state')
+  const worktree = join(sandboxRoot, 'fork-linked-worktree')
+  mkdirSync(join(worktree, '.git'), { recursive: true })
+  const keyOf = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 12)
+  const installDir = join(stateRoot, keyOf('R_upstream'))
+  const originDir = join(stateRoot, '000-origin-config')
+  t.after(() => {
+    for (const dir of [installDir, originDir]) rmSync(dir, { recursive: true, force: true })
+  })
+  const own = {
+    'issue-handoff': { pi: { model: 'openai/handoff', effort: 'high' } },
+    'local-dev': { pi: { model: 'openai/local', effort: 'medium' } },
+    'branch-sync': { pi: { model: 'openai/sync', effort: 'low' } }
+  }
+  const write = (dir: string, repository: string, orca: unknown, policy = {}) => {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'autopilot.json'), JSON.stringify({
+      orca, policy, repositories: [{ repository, repo_path: join(sandboxRoot, 'fork-main-checkout'), labels: ['custom'] }]
+    }))
+  }
+  let repositoryId: string | null = 'R_upstream'
+  const launches: string[][] = []
+  const runner: CommandRunner = async (cmd, args) => {
+    if (cmd === 'git' && args.includes('--show-toplevel')) return commandResult(worktree)
+    if (cmd === 'git' && args.includes('get-url')) return commandResult('https://github.com/fork/demo.git')
+    if (cmd === 'git' && args.includes('--git-common-dir')) return commandResult('.git')
+    if (cmd === 'gh' && args[0] === 'repo') {
+      return repositoryId
+        ? commandResult(JSON.stringify({ id: repositoryId }))
+        : { exitCode: 1, stdout: '', stderr: 'offline' }
+    }
+    if (cmd === 'gh') return commandResult('[]')
+    if (cmd === 'orca' && args[1] === 'launch') {
+      launches.push(args.slice(args.indexOf('--agent') + 1, args.indexOf('--worktree')))
+      return commandResult('{}')
+    }
+    return { exitCode: 1, stdout: '', stderr: '' }
+  }
+  const saved: Array<Parameters<typeof saveAgentConfig>[0]> = []
+  const tui = new IssueBoardTui(worktree, {
+    writeOutput: () => {},
+    launchRunner: runner,
+    resolveInstallRepositoryId: async () => repositoryId,
+    saveAgentConfig: async (params) => {
+      saved.push(params)
+      throw new Error('save stubbed')
+    }
+  })
+  const internal = tui as unknown as {
+    state: TuiState
+    refresh: () => Promise<void>
+    handleComposerSubmit: (text: string) => Promise<void>
+    handleSyncDivergedBranch: (item: unknown) => Promise<void>
+    handleToggleWorkerMode: (arg: string) => Promise<void>
+    handleEnableAutopilot: () => Promise<void>
+    handleEvent: (event: ReturnType<InputParser['feed']>[number]) => void
+  }
+  const parser = new InputParser()
+  const send = (text: string) => {
+    for (const event of parser.feed(text)) internal.handleEvent(event)
+  }
+  const settings = () => {
+    const modal = internal.state.modal
+    assert.equal(modal.type, 'settings')
+    return modal
+  }
+  const open = async () => {
+    internal.state.snapshot = await loadBoardSnapshot(worktree, new Map<string, PendingHandoff>(), runner)
+    internal.state.modal = { type: 'none' }
+    send('/agent\r')
+  }
+  const addAndSave = async () => {
+    settings().workTypeLaunch['pr-conflict'].pi = { model: 'openai/new' }
+    saved.length = 0
+    internal.state.errorNotice = null
+    send('\x13')
+    await new Promise((done) => setImmediate(done))
+  }
+
+  // A config that only matches origin must not win over the one install writes.
+  for (const withOriginConfig of [false, true]) {
+    write(installDir, 'owner/upstream', { default_agent: 'pi', allowed_agents: ['pi'], work_type_launch: own })
+    if (withOriginConfig) {
+      write(originDir, 'fork/demo', { default_agent: 'codex', work_type_launch: { 'local-dev': { pi: { model: 'openai/wrong' } } } })
+    }
+    await open()
+    const snap = internal.state.snapshot
+    assert.ok(snap)
+    assert.equal(snap.repository, 'fork/demo')
+    assert.equal(snap.defaultAgent, 'pi')
+    assert.deepEqual(settings().workTypeLaunch['local-dev'].pi, own['local-dev'].pi)
+    await addAndSave()
+    assert.deepEqual(JSON.parse(JSON.stringify(saved[0]?.workTypeLaunch)), {
+      ...own, 'issue-repair': {}, 'pr-conflict': { pi: { model: 'openai/new' } }
+    })
+
+    launches.length = 0
+    const common = { repoPath: worktree, repository: snap.repository, installRepositoryId: snap.installRepositoryId, defaultAgent: snap.defaultAgent, runner }
+    for (const mode of ['handoff', 'local'] as const) {
+      await submitIssueFromTui({
+        ...common, autopilotInstalled: true, mode, kind: 'bug', title: 'fork launch',
+        pendingHandoffs: new Map<string, PendingHandoff>()
+      })
+    }
+    await syncDivergedBranchFromTui({
+      ...common, syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: true, dirty: false }
+    })
+    assert.deepEqual(launches, [
+      ['pi', '--model', 'openai/handoff', '--effort', 'high'],
+      ['pi', '--model', 'openai/local', '--effort', 'medium'],
+      ['pi', '--model', 'openai/sync', '--effort', 'low']
+    ])
+  }
+
+  // install resolves the repo again, so the save must tell it which one was checked.
+  const checked = saved[0]
+  assert.ok(checked)
+  // install resets every option it is not given, so they must come from the config it replaces.
+  write(installDir, 'owner/upstream', { default_agent: 'pi', work_type_launch: own }, { publication: 'never', worker_mode: 'lite' })
+  let installArgs: string[] = []
+  await saveAgentConfig({
+    ...checked,
+    findExecutable: () => process.execPath,
+    runner: async (_cmd, args) => {
+      if (args.includes('install')) installArgs = args
+      return commandResult('{}')
+    }
+  })
+  for (const [flag, value] of [['--expect-repository-id', 'R_upstream'], ['--publication', 'never'], ['--label', 'custom'], ['--worker-mode', 'lite']]) {
+    assert.equal(installArgs[installArgs.indexOf(flag) + 1], value, flag)
+  }
+  await assert.rejects(saveAgentConfig({
+    ...checked,
+    findExecutable: () => process.execPath,
+    runner: async () => ({ exitCode: 2, stdout: '', stderr: 'error: unrecognized arguments: --expect-repository-id R_upstream' })
+  }), /github-issue-autopilot 版本过旧/)
+
+  // The console's own handlers must carry the ID, not only the helpers they call.
+  internal.refresh = async () => {}
+  launches.length = 0
+  for (const mode of ['handoff', 'local'] as const) {
+    internal.state.composer.mode = mode
+    await internal.handleComposerSubmit('fork launch')
+  }
+  await internal.handleSyncDivergedBranch({
+    id: 'sync', syncBranch: { branch: 'main', ahead: 1, behind: 1, hasConflict: true, dirty: false }
+  })
+  assert.deepEqual(launches, [
+    ['pi', '--model', 'openai/handoff', '--effort', 'high'],
+    ['pi', '--model', 'openai/local', '--effort', 'medium'],
+    ['pi', '--model', 'openai/sync', '--effort', 'low']
+  ])
+  saved.length = 0
+  await internal.handleToggleWorkerMode('on')
+  await internal.handleEnableAutopilot()
+  assert.deepEqual(saved.map((params) => params.repositoryId), ['R_upstream', 'R_upstream'])
+
+  // A board that is stale or still loading must neither replace the agents on disk nor block a save.
+  assert.ok(internal.state.snapshot)
+  const staleBoard = internal.state.snapshot
+  for (const snapshot of [{ ...internal.state.snapshot, installRepositoryId: null, defaultAgent: 'codex', allowedAgents: ['codex'] }, null]) {
+    internal.state.snapshot = snapshot
+    saved.length = 0
+    await internal.handleToggleWorkerMode('on')
+    await internal.handleEnableAutopilot()
+    const pick = saved.map((params) => [params.repositoryId, params.defaultAgent, params.allowedAgents])
+    assert.deepEqual(pick, [['R_upstream', 'pi', ['pi']], ['R_upstream', 'pi', ['pi']]])
+  }
+  // Another repo's agents, whether from the same checkout path or an older board, must not reach a new repo.
+  mkdirSync(originDir, { recursive: true })
+  writeFileSync(join(originDir, 'autopilot.json'), JSON.stringify({
+    orca: { default_agent: 'pi', allowed_agents: ['pi', 'claude'] }, repositories: [{ repository: 'fork/demo', repo_path: worktree }]
+  }))
+  repositoryId = 'R_new'
+  for (const snapshot of [null, staleBoard]) {
+    internal.state.snapshot = snapshot
+    saved.length = 0
+    await internal.handleToggleWorkerMode('on')
+    await internal.handleEnableAutopilot()
+    const pick = saved.map((params) => [params.repositoryId, params.defaultAgent, params.allowedAgents])
+    assert.deepEqual(pick, [['R_new', 'codex', ['codex']], ['R_new', 'codex', ['codex']]])
+  }
+  repositoryId = null
+  saved.length = 0
+  await internal.handleToggleWorkerMode('on')
+  await internal.handleEnableAutopilot()
+  assert.equal(saved.length, 0)
+  assert.match(String(internal.state.errorNotice), /无法通过 gh 确认/)
+  repositoryId = 'R_upstream'
+
+  // Any save without an ID, or over a config the console cannot use, stops before install runs.
+  installArgs = []
+  const refused = (id: string | null) => saveAgentConfig({
+    ...checked,
+    repositoryId: id,
+    findExecutable: () => process.execPath,
+    runner: async (_cmd, args) => {
+      installArgs = args
+      return commandResult('{}')
+    }
+  })
+  await assert.rejects(refused(null), /无法通过 gh 确认/)
+  writeFileSync(join(installDir, 'autopilot.json'), JSON.stringify({ repositories: [] }))
+  await assert.rejects(refused('R_upstream'), /无法读取/)
+  assert.deepEqual(installArgs, [])
+  write(installDir, 'owner/upstream', { default_agent: 'pi', work_type_launch: own })
+
+  // The installer retries a dropped connection, so one must not block a save it would complete.
+  let attempts = 0
+  const flaky = async () => ++attempts < 3 ? { exitCode: 1, stdout: '', stderr: 'unexpected EOF' } : commandResult('{"id":"R_upstream"}')
+  assert.equal(await resolveInstallRepositoryId(worktree, flaky), 'R_upstream')
+  assert.equal(attempts, 3)
+  attempts = 0
+  assert.equal(await resolveInstallRepositoryId(worktree, async () => { attempts += 1; return { exitCode: 1, stdout: '', stderr: 'not found' } }), null)
+  assert.equal(attempts, 1)
+
+  // An unresolved repo, or one that resolves differently by save time, must not overwrite unseen settings.
+  rmSync(originDir, { recursive: true, force: true })
+  repositoryId = null
+  await open()
+  assert.deepEqual(settings().workTypeLaunch['local-dev'], Object.create(null))
+  await addAndSave()
+  assert.equal(saved.length, 0)
+  assert.match(String(internal.state.errorNotice), /无法通过 gh 确认/)
+  repositoryId = 'R_upstream'
+  await addAndSave()
+  assert.equal(saved.length, 0)
+  assert.match(String(internal.state.errorNotice), /仓库已变化/)
+
+  // install would replace a config the console cannot use, so neither a blank page nor origin's config may be saved.
+  for (const withOriginConfig of [false, true]) {
+    writeFileSync(join(installDir, 'autopilot.json'), JSON.stringify({ orca: { work_type_launch: own }, repositories: [] }))
+    if (withOriginConfig) write(originDir, 'fork/demo', { default_agent: 'pi', work_type_launch: own })
+    await open()
+    await addAndSave()
+    assert.equal(saved.length, 0)
+    assert.match(String(internal.state.errorNotice), /仓库已变化|无法读取/)
+  }
+  rmSync(originDir, { recursive: true, force: true })
+
+  // Without Autopilot, a first save still installs; an ID with no directory keeps the slug match.
+  rmSync(installDir, { recursive: true, force: true })
+  await open()
+  await addAndSave()
+  assert.deepEqual({ ...saved[0]?.workTypeLaunch?.['pr-conflict'] }, { pi: { model: 'openai/new' } })
+  assert.equal(saved[0]?.agentLaunch, undefined, 'nothing was loaded, so nothing may be cleared')
+  write(originDir, 'fork/demo', { default_agent: 'pi', work_type_launch: own })
+  await open()
+  assert.deepEqual(settings().workTypeLaunch['local-dev'].pi, own['local-dev'].pi)
+})
+
 test('loadBoardSnapshot surfaces handoff unexpected exit, handoff stall, and system-alert rendering', async () => {
   const repoPath = join(sandboxRoot, 'demo-fallback-repo')
   const nowMs = Date.parse('2026-11-26T17:30:00Z')
@@ -1776,6 +2032,7 @@ test('renderTui positions native cursor in reply modal and hides cursor in non-e
       'issue-repair': {}, 'pr-conflict': {}, 'issue-handoff': {}, 'local-dev': {}, 'branch-sync': {}
     },
     loadedWorkTypeLaunch: {},
+    loadedConfigPath: null,
     modelInput: null,
     modelPicker: null,
     cursor: 0,

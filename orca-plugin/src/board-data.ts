@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   cpSync,
@@ -12,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -132,16 +133,37 @@ export type GithubIssueRow = {
   body?: string
 }
 
+// Mirrors Path.expanduser in autopilot_admin.py, so both sides use one state root.
+function expandHome(path: string): string {
+  const windows = process.platform === 'win32'
+  const prefix = path.match(windows ? /^~[^\\/]*/ : /^~[^/]*/)?.[0]
+  if (!prefix) return path
+  const name = prefix.slice(1)
+  let home = homedir()
+  if (name && name !== userInfo().username) {
+    // shortcut: another POSIX user's home is not looked up, add a passwd lookup if anyone needs it
+    if (!windows || process.env.USERNAME !== basename(home)) return path
+    home = join(dirname(home), name)
+  }
+  return home + path.slice(prefix.length)
+}
+
 export function getAutopilotStateRoot(): string {
   const override = process.env.GITHUB_ISSUE_AUTOPILOT_STATE_ROOT
-  if (override && override.trim()) return resolve(override)
+  if (override && override.trim()) return resolve(expandHome(override))
   return join(homedir(), '.local', 'state', 'github-issue-autopilot')
+}
+
+// Mirrors stable_key in autopilot_admin.py.
+function installStateKey(repositoryId: string): string {
+  return createHash('sha256').update(repositoryId).digest('hex').slice(0, 12)
 }
 
 export function findAutopilotConfigForRepo(
   repoPath: string | null,
   repository: string | null,
-  stateRoot = getAutopilotStateRoot()
+  stateRoot = getAutopilotStateRoot(),
+  repositoryId: string | null = null
 ): AutopilotConfigInfo | null {
   if (!existsSync(stateRoot)) return null
   const normalizedRepoPath = repoPath ? resolve(repoPath) : null
@@ -150,6 +172,11 @@ export function findAutopilotConfigForRepo(
     entries = readdirSync(stateRoot)
   } catch {
     return null
+  }
+  // The directory install writes wins over a path or slug match.
+  const installKey = repositoryId ? installStateKey(repositoryId) : null
+  if (installKey && entries.includes(installKey)) {
+    entries = [installKey, ...entries.filter((name) => name !== installKey)]
   }
   for (const name of entries) {
     if (name === 'archives') continue
@@ -188,7 +215,7 @@ export function findAutopilotConfigForRepo(
         repository &&
         entry.repository &&
         repository.toLowerCase() === entry.repository.toLowerCase()
-      if (matchPath || matchRepo) {
+      if (name === installKey || matchPath || matchRepo) {
         const dbRel = raw.state_db || 'state.sqlite3'
         const dbPath = resolve(dir, dbRel)
         const defaultAgent = raw.orca?.default_agent?.trim() || null
@@ -250,6 +277,21 @@ export function findAutopilotConfigForRepo(
     }
   }
   return null
+}
+
+// install replaces whole fields, so a save needs the config it would replace, or proof there is none.
+export function requireInstallConfig(
+  repoPath: string | null,
+  repository: string | null,
+  repositoryId: string | null | undefined
+): AutopilotConfigInfo | null {
+  if (!repositoryId) throw new Error('无法通过 gh 确认当前仓库，未保存以免覆盖已有设置')
+  const current = findAutopilotConfigForRepo(repoPath, repository, undefined, repositoryId)
+  const installPath = join(getAutopilotStateRoot(), installStateKey(repositoryId), 'autopilot.json')
+  if (existsSync(installPath) && current?.configPath !== installPath) {
+    throw new Error(`无法读取现有设置，未保存以免覆盖：${installPath}`)
+  }
+  return current
 }
 
 // Mirrors validate_agent_launch in orca_platform.py, so a hand-edited config fails before a launch.
@@ -317,9 +359,10 @@ export function workTypeLaunchArgs(
   workType: WorkType,
   agent: string,
   repoPath: string,
-  repository: string | null
+  repository: string | null,
+  repositoryId: string | null = null
 ): string[] {
-  const config = findAutopilotConfigForRepo(repoPath, repository)
+  const config = findAutopilotConfigForRepo(repoPath, repository, undefined, repositoryId)
   if (config?.workTypeLaunch !== undefined) assertWorkTypeLaunch(config.workTypeLaunch)
   assertAgentLaunch(config?.agentLaunch ?? {}, 'agent_launch')
   const launch = config?.workTypeLaunch?.[workType]?.[agent] ?? config?.agentLaunch?.[agent]
@@ -447,6 +490,7 @@ export async function resolvePreferredAgent(
 export function buildAutopilotInstallArgs(params: {
   adminScript: string
   repoPath: string
+  repositoryId?: string
   defaultAgent: string
   allowedAgents?: string[]
   agentLaunch?: AgentLaunchConfig
@@ -460,6 +504,7 @@ export function buildAutopilotInstallArgs(params: {
   }
   const existing = params.existing ?? null
   const args = [params.adminScript, 'install', '--repo-path', params.repoPath, '--agent', defaultAgent]
+  if (params.repositoryId) args.push('--expect-repository-id', params.repositoryId)
 
   const extraAllowed = Array.from(
     new Set((params.allowedAgents ?? []).map((a) => a.trim()).filter((a) => a && a !== defaultAgent))
@@ -784,6 +829,24 @@ export async function resolveGitRepository(
     return { rootPath, repository: gh.stdout.trim() }
   }
   return { rootPath, repository: null }
+}
+
+// Same lookup as repository_metadata in autopilot_admin.py; gh may resolve another repo than origin.
+export async function resolveInstallRepositoryId(
+  repoPath: string,
+  runner: CommandRunner = defaultRunner
+): Promise<string | null> {
+  const view = () => runner('gh', ['repo', 'view', '--json', 'id'], { cwd: repoPath })
+  let gh = await view()
+  // The installer retries a dropped connection twice.
+  for (let i = 0; i < 2 && gh.exitCode !== 0 && gh.stderr.includes('EOF'); i += 1) gh = await view()
+  if (gh.exitCode !== 0) return null
+  try {
+    const value: unknown = JSON.parse(gh.stdout)
+    return isRecord(value) && typeof value.id === 'string' && value.id ? value.id : null
+  } catch {
+    return null
+  }
 }
 
 export function parseGithubRepoFromRemote(url: string): string | null {

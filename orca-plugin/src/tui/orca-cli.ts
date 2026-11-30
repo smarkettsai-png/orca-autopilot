@@ -31,7 +31,9 @@ import {
   readLedgerIssues,
   readLocalDevLock,
   readPiModels,
+  requireInstallConfig,
   resolveGitRepository,
+  resolveInstallRepositoryId,
   resolvePreferredAgent,
   workTypeLaunchArgs,
   type AutopilotConfigInfo,
@@ -500,7 +502,7 @@ export async function loadBoardSnapshot(
   const repository = gitInfo.repository
   const autopilot = findAutopilotConfigForRepo(repoPath, repository)
 
-  const [ledgerRows, ghResult, pullRequests, agentState, installedAgents, autopilotRunning, branchSync] =
+  const [ledgerRows, ghResult, pullRequests, agentState, installedAgents, autopilotRunning, branchSync, installRepositoryId] =
     await Promise.all([
       autopilot ? readLedgerIssues(autopilot.dbPath, runner) : Promise.resolve([]),
       fetchGithubIssuesWithStatus(repoPath, runner),
@@ -508,12 +510,15 @@ export async function loadBoardSnapshot(
       collectOrcaAgentState(repoPath, runner),
       listInstalledAgents(runner),
       detectAutopilotRunning(autopilot, runner),
-      inspectLocalBranchSync(repoPath, snapshotRunner)
+      inspectLocalBranchSync(repoPath, snapshotRunner),
+      resolveInstallRepositoryId(repoPath, runner)
     ])
   const githubIssues = ghResult.issues
+  // Agent settings follow install; Issue and ledger data keep their own source.
+  const agentConfig = findAutopilotConfigForRepo(repoPath, repository, undefined, installRepositoryId)
 
   const preferredAgent = await resolvePreferredAgent(
-    autopilot?.defaultAgent ?? null,
+    agentConfig?.defaultAgent ?? null,
     runner,
     installedAgents
   )
@@ -1266,12 +1271,13 @@ export async function loadBoardSnapshot(
   return {
     projectName: basename(repoPath),
     repository: autopilot?.repository || repository,
+    installRepositoryId,
     repoPath,
     autopilotInstalled: Boolean(autopilot),
     autopilotRunning,
     workerMode: autopilot?.workerMode ?? null,
-    defaultAgent: autopilot?.defaultAgent ?? null,
-    allowedAgents: autopilot?.allowedAgents ?? [],
+    defaultAgent: agentConfig?.defaultAgent ?? null,
+    allowedAgents: agentConfig?.allowedAgents ?? [],
     installedAgents,
     piModels: readPiModels(),
     preferredAgent,
@@ -1297,6 +1303,7 @@ export function withAgentPreamble(agent: string, prompt: string): string {
 export async function submitIssueFromTui(params: {
   repoPath: string
   repository: string | null
+  installRepositoryId?: string | null
   autopilotInstalled: boolean
   defaultAgent: string | null
   mode: SubmitMode
@@ -1319,7 +1326,7 @@ export async function submitIssueFromTui(params: {
 
   if (params.mode === 'local') {
     const agent = await resolvePreferredAgent(params.defaultAgent, runner)
-    const modelArgs = workTypeLaunchArgs('local-dev', agent, params.repoPath, params.repository)
+    const modelArgs = workTypeLaunchArgs('local-dev', agent, params.repoPath, params.repository, params.installRepositoryId)
     const branchRes = await runner('git', ['-C', params.repoPath, 'branch', '--show-current'], {
       timeoutMs: 5_000
     })
@@ -1481,7 +1488,7 @@ export async function submitIssueFromTui(params: {
       'launch',
       '--agent',
       agent,
-      ...workTypeLaunchArgs('issue-handoff', agent, params.repoPath, params.repository),
+      ...workTypeLaunchArgs('issue-handoff', agent, params.repoPath, params.repository, params.installRepositoryId),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',
@@ -1596,15 +1603,17 @@ export async function runIssueAdminAction(
 
 export async function saveAgentConfig(params: {
   repoPath: string
+  repositoryId?: string | null
   defaultAgent: string
   allowedAgents: string[]
   agentLaunch?: AgentLaunchConfig
   workTypeLaunch?: WorkTypeLaunchConfig
   workerMode?: WorkerMode | null
   runner?: CommandRunner
+  findExecutable?: Parameters<typeof resolvePythonCommand>[0]
 }): Promise<string> {
   const runner = params.runner ?? defaultRunner
-  const existing = findAutopilotConfigForRepo(params.repoPath, null)
+  const existing = requireInstallConfig(params.repoPath, null, params.repositoryId)
   const adminScript =
     findBundledAutopilotAdmin(resolvePluginRootFromTui()) ||
     (existing && existing.runtimeAdminPath)
@@ -1620,6 +1629,7 @@ export async function saveAgentConfig(params: {
   const args = buildAutopilotInstallArgs({
     adminScript,
     repoPath: params.repoPath,
+    repositoryId: params.repositoryId ?? undefined,
     defaultAgent: params.defaultAgent.trim(),
     allowedAgents: normalizedAllowed,
     agentLaunch: params.agentLaunch,
@@ -1627,8 +1637,12 @@ export async function saveAgentConfig(params: {
     workerMode: params.workerMode,
     existing
   })
-  const res = await runPython(runner, args, { timeoutMs: 45_000 })
+  const res = await runPython(runner, args, { timeoutMs: 45_000 }, params.findExecutable)
   if (res.exitCode !== 0) {
+    // Never retry without the check: that could overwrite another repo's settings.
+    if (/unrecognized arguments:.*--expect-repository-id/.test(res.stderr)) {
+      throw new Error(`github-issue-autopilot 版本过旧，未保存，请先更新：${adminScript}`)
+    }
     throw new Error(res.stderr.trim() || res.stdout.trim() || '保存 Agent 配置失败')
   }
   return `已更新执行 Agent 为 ${params.defaultAgent.trim()}（允许：${normalizedAllowed.join(', ')}）`
@@ -1664,6 +1678,7 @@ export async function syncDivergedBranchFromTui(params: {
   syncBranch: BranchSyncStatus
   defaultAgent: string | null
   repository?: string | null
+  installRepositoryId?: string | null
   runner?: CommandRunner
 }): Promise<{ mode: 'auto-rebase' | 'agent-launched'; message: string }> {
   const runner = params.runner ?? defaultRunner
@@ -1706,7 +1721,7 @@ export async function syncDivergedBranchFromTui(params: {
       'launch',
       '--agent',
       agent,
-      ...workTypeLaunchArgs('branch-sync', agent, params.repoPath, params.repository ?? null),
+      ...workTypeLaunchArgs('branch-sync', agent, params.repoPath, params.repository ?? null, params.installRepositoryId),
       '--worktree',
       `path:${params.repoPath}`,
       '--surface',

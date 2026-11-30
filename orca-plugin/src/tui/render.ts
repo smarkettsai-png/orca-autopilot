@@ -65,6 +65,7 @@ export type ModalState =
       agentLaunch: AgentLaunchConfig
       workTypeLaunch: Record<WorkType, AgentLaunchConfig>
       loadedWorkTypeLaunch: WorkTypeLaunchConfig
+      loadedConfigPath: string | null
       modelInput: { agent: string; text: string } | null
       modelPicker: { models: string[]; cursor: number } | null
       cursor: number
