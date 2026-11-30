@@ -1220,11 +1220,20 @@ export class IssueBoardTui {
     }
   }
 
-  private async handleToggleWorkerMode(arg: string) {
+  // The board may be stale or still loading, so a save takes the agents from the config it replaces.
+  private async currentAgentSettings() {
     const snap = this.state.snapshot
     const repoPath = snap?.repoPath || this.targetPath
-    const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
+    const repositoryId = await this.resolveInstallRepositoryId(repoPath)
+    const current = requireInstallConfig(repoPath, snap?.repository ?? null, repositoryId)
+    const source = current?.defaultAgent ? current : snap
+    const defaultAgent = source?.defaultAgent || snap?.preferredAgent || 'codex'
+    const allowedAgents = source?.allowedAgents?.length ? source.allowedAgents : [defaultAgent]
+    return { repoPath, repositoryId, defaultAgent, allowedAgents }
+  }
+
+  private async handleToggleWorkerMode(arg: string) {
+    const snap = this.state.snapshot
     const lower = arg.trim().toLowerCase()
     let nextMode: 'standard' | 'lite' = snap?.workerMode === 'lite' ? 'standard' : 'lite'
     if (['off', 'standard', 'full', '关闭', '标准'].includes(lower)) {
@@ -1237,10 +1246,7 @@ export class IssueBoardTui {
     this.render()
     try {
       await this.saveAgentConfig({
-        repoPath,
-        repositoryId: snap?.installRepositoryId,
-        defaultAgent: agent,
-        allowedAgents,
+        ...(await this.currentAgentSettings()),
         workerMode: nextMode
       })
       if (nextMode === 'lite' && this.state.composer.mode === 'handoff') {
@@ -1257,19 +1263,10 @@ export class IssueBoardTui {
   }
 
   private async handleEnableAutopilot() {
-    const snap = this.state.snapshot
-    const repoPath = snap?.repoPath || this.targetPath
-    const agent = snap?.defaultAgent || snap?.preferredAgent || 'codex'
-    const allowedAgents = snap?.allowedAgents?.length ? snap.allowedAgents : [agent]
     this.state.loading = true
     this.render()
     try {
-      await this.saveAgentConfig({
-        repoPath,
-        repositoryId: snap?.installRepositoryId,
-        defaultAgent: agent,
-        allowedAgents
-      })
+      await this.saveAgentConfig(await this.currentAgentSettings())
       void this.refresh(true)
     } catch (err) {
       this.state.loading = false

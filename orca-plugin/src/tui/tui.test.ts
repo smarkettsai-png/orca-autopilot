@@ -1686,6 +1686,24 @@ test('a linked worktree uses the config install writes when gh and origin resolv
   await internal.handleEnableAutopilot()
   assert.deepEqual(saved.map((params) => params.repositoryId), ['R_upstream', 'R_upstream'])
 
+  // A board that is stale or still loading must neither replace the agents on disk nor block a save.
+  assert.ok(internal.state.snapshot)
+  for (const snapshot of [{ ...internal.state.snapshot, installRepositoryId: null, defaultAgent: 'codex', allowedAgents: ['codex'] }, null]) {
+    internal.state.snapshot = snapshot
+    saved.length = 0
+    await internal.handleToggleWorkerMode('on')
+    await internal.handleEnableAutopilot()
+    const pick = saved.map((params) => [params.repositoryId, params.defaultAgent, params.allowedAgents])
+    assert.deepEqual(pick, [['R_upstream', 'pi', ['pi']], ['R_upstream', 'pi', ['pi']]])
+  }
+  repositoryId = null
+  saved.length = 0
+  await internal.handleToggleWorkerMode('on')
+  await internal.handleEnableAutopilot()
+  assert.equal(saved.length, 0)
+  assert.match(String(internal.state.errorNotice), /无法通过 gh 确认/)
+  repositoryId = 'R_upstream'
+
   // Any save without an ID, or over a config the console cannot use, stops before install runs.
   installArgs = []
   const refused = (id: string | null) => saveAgentConfig({
