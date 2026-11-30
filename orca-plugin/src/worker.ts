@@ -83,7 +83,7 @@ export default function activate(
   } catch (err) {
     orca.log('bundled skills/cli sync skipped: ' + String(err))
   }
-  const notifiedIds = new Set<string>()
+  const notifiedIds = new Map<string, string>()
   const activeBoardTerminals = new Map<string, string>()
   const trusted = new TrustedWorkspaces()
   let pending: Promise<unknown> = Promise.resolve()
@@ -281,9 +281,15 @@ export default function activate(
             : `在终端打开 ${summary.projectName} 的 Orca Autopilot 控制台 (TUI)`
       })
 
+      // Once answered, the same terminal's next question notifies again. Only this project's
+      // ids, or switching projects would repeat every notification.
+      const currentIds = new Set(summary.needsYou.map((item) => item.id))
+      for (const [id, project] of notifiedIds) {
+        if (project === summary.projectName && !currentIds.has(id)) notifiedIds.delete(id)
+      }
       for (const item of summary.needsYou) {
         if (!notifiedIds.has(item.id)) {
-          notifiedIds.add(item.id)
+          notifiedIds.set(item.id, summary.projectName)
           await orca.host.call('notifications.show', {
             title: `${summary.projectName} 需要你确认`,
             body: item.title

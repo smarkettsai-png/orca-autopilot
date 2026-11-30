@@ -64,7 +64,7 @@ The child Agent must finish with exactly one receipt line:
 AUTOPILOT_RESULT: {"status":"ready-for-review","summary":"verified local result","run_id":"...","worktree_path":"/absolute/path","branch":"...","base_sha":"...","head_sha":"..."}
 ```
 
-Allowed statuses are `ready-for-review`, `needs-human`, `blocked`, and `failed`. The worker must send Orca `worker_done`, and its final transcript must contain the receipt above. A missing or malformed receipt is `failed` and may receive the bounded automatic retry. A success receipt with mismatched identity or unverifiable Git evidence is `needs-human`, as are explicit worker requests for human judgment. Preserve failed worktrees and Orca output until the user inspects or explicitly discards them.
+Allowed statuses are `ready-for-review`, `needs-human`, `blocked`, and `failed`. The worker must send Orca `worker_done`, and its final transcript must contain the receipt above. A missing or malformed receipt is `failed` and may receive the bounded automatic retry, unless the repair ledger is `BLOCKED`, which is `needs-human`. A success receipt with mismatched identity or unverifiable Git evidence is `needs-human`, as are explicit worker requests for human judgment. Preserve failed worktrees and Orca output until the user inspects or explicitly discards them.
 
 ## Preserve boundaries
 

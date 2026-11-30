@@ -78,8 +78,9 @@ class IssueWatcherTests(unittest.TestCase):
             "updatedAt": "2026-08-27T01:01:00Z",
         }
 
-    def ledger(self, attempts: int = 2) -> WATCHER.Ledger:
-        ledger = WATCHER.Ledger(self.db, lease_seconds=20, max_attempts=attempts)
+    def ledger(self, attempts: int = 2, name: str | None = None) -> WATCHER.Ledger:
+        db = self.db.with_name(name) if name else self.db
+        ledger = WATCHER.Ledger(db, lease_seconds=20, max_attempts=attempts)
         self.addCleanup(ledger.close)
         return ledger
 
@@ -1679,7 +1680,11 @@ class IssueWatcherTests(unittest.TestCase):
         self.assertNotIn("work_type_launch", WATCHER.load_config(path)["orca"])
         launch = {"pi": {"model": "provider/model", "effort": "off"}}
         work_types = (
-            "issue-repair", "pr-conflict", "issue-handoff", "local-dev", "branch-sync",
+            "issue-repair",
+            "pr-conflict",
+            "issue-handoff",
+            "local-dev",
+            "branch-sync",
         )
         valid: list[Any] = [{}, {"issue-repair": {}}, dict.fromkeys(work_types, launch)]
         for value in valid:
@@ -2187,9 +2192,7 @@ class IssueWatcherTests(unittest.TestCase):
                 closed = ledger.claim_many(
                     3, is_dependency_satisfied=lambda repo, num: num == 1
                 )
-                self.assertEqual(
-                    expected, [item["issue_number"] for item in closed]
-                )
+                self.assertEqual(expected, [item["issue_number"] for item in closed])
 
     def test_claim_many_detects_dependency_cycle_and_blocks_issue(self) -> None:
         ledger = self.ledger()
@@ -2311,7 +2314,7 @@ class IssueWatcherTests(unittest.TestCase):
             last_heartbeat=WATCHER.iso(t0),
         )
 
-        t_late = t0 + dt.timedelta(seconds=1200)
+        t_late = t0 + dt.timedelta(seconds=4100)
         with mock.patch.object(
             WATCHER,
             "orca_call",
@@ -2330,6 +2333,313 @@ class IssueWatcherTests(unittest.TestCase):
         patch_path = Path(completed[0]["failure_patch_path"])
         self.assertTrue(patch_path.is_file())
         self.assertIn("partial.txt", patch_path.read_text(encoding="utf-8"))
+
+    def dispatched(
+        self, ledger: Any, t0: dt.datetime, **overrides: Any
+    ) -> dict[str, Any]:
+        ledger.enqueue(self.issue())
+        claimed = ledger.claim_next(at=t0)
+        assert claimed is not None
+        fields = {
+            "run_id": str(uuid.uuid4()),
+            "agent_id": "pi",
+            "orca_task_id": "task-1",
+            "orca_dispatch_id": "dispatch-1",
+            "orca_worktree_id": f"repo::{self.root / 'wt-1'}",
+            "worktree_path": str(self.root / "wt-1"),
+            "branch": "owner/issue-1-attempt-1",
+            "last_heartbeat": WATCHER.iso(t0),
+            **overrides,
+        }
+        ledger.assign_orca(claimed["node_id"], claimed["attempt_number"], **fields)
+        return fields
+
+    def reconcile_with(
+        self,
+        ledger: Any,
+        config: dict[str, Any],
+        show: Any,
+        output: str = "",
+        at: dt.datetime | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Reconcile once; each worker-show takes the next value of a list."""
+        shows = list(show) if isinstance(show, list) else None
+        verbs: list[str] = []
+
+        def fake_orca(_cfg: Any, *args: str) -> dict[str, Any]:
+            verbs.append(args[1])
+            if args[1] == "worker-show":
+                value = shows.pop(0) if shows is not None else show
+                if isinstance(value, Exception):
+                    raise value
+                return {"ok": True, "result": value}
+            if args[1] == "worker-read":
+                return {"ok": True, "result": {"output": output}}
+            return {"ok": True, "result": {}}
+
+        with mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca):
+            return WATCHER.reconcile_workers(config, ledger, at=at), verbs
+
+    def test_reconcile_keeps_productive_worker_until_absolute_limit(self) -> None:
+        config = self.config()
+        config["worker_timeout_seconds"] = 1000
+        config["heartbeat_timeout_seconds"] = 900
+        ledger = self.ledger(attempts=2)
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+        self.dispatched(ledger, t0)
+        working = {"state": "ready", "liveness": "live", "activity": "working"}
+        for seconds in (600, 1200, 1900, 2700, 3500, 3900):
+            completed, verbs = self.reconcile_with(
+                ledger,
+                config,
+                working,
+                f"tick {seconds}",
+                t0 + dt.timedelta(seconds=seconds),
+            )
+            self.assertEqual([], completed)
+            self.assertNotIn("worker-stop", verbs)
+        # The lease (20s here) has long expired, yet the attempt is not stale.
+        self.assertEqual([], ledger.claim_many(3, at=t0 + dt.timedelta(seconds=3900)))
+        self.assertEqual("running", ledger.snapshot()["issues"][0]["status"])
+
+        completed, verbs = self.reconcile_with(
+            ledger, config, working, "tick 4100", t0 + dt.timedelta(seconds=4100)
+        )
+        self.assertEqual("failed", completed[0]["status"])
+        self.assertIn("hard timeout of 4000s", completed[0]["summary"])
+        self.assertIn("worker-stop", verbs)
+
+    def test_reconcile_without_stall_detection_stops_at_worker_timeout(self) -> None:
+        config = self.config()
+        config["worker_timeout_seconds"] = 1000
+        config["heartbeat_timeout_seconds"] = 0
+        ledger = self.ledger(attempts=2)
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+        self.dispatched(ledger, t0)
+        completed, _ = self.reconcile_with(
+            ledger,
+            config,
+            {"state": "ready"},
+            "tick",
+            t0 + dt.timedelta(seconds=1100),
+        )
+        self.assertIn("hard timeout of 1000s", completed[0]["summary"])
+
+    def test_worker_waiting_reads_concise_and_full_orca_receipts(self) -> None:
+        cases = [
+            ({"liveness": "live", "activity": "working"}, False),
+            ({"activity": "working", "waitingOnHuman": "approval (via hook)"}, True),
+            ({"activity": "working", "waitingOnHuman": "unknown"}, None),
+            ({"activity": "working", "attention": ["input"]}, True),
+            ({"activity": "working", "attention": ["failure"]}, False),
+            ({"liveness": "live", "activity": "idle"}, True),
+            ({"liveness": "live", "activity": "permission"}, True),
+            ({"liveness": "unverifiable"}, None),
+            ({"liveness": "exited", "waitingOnHuman": "unknown"}, False),
+            ({"status": "running"}, None),
+            (
+                {
+                    "projection": {
+                        "stage": {"activity": "working"},
+                        "liveness": {"verdict": "live"},
+                        "attention": {"categories": []},
+                    },
+                    "observation": {"agentWait": {"source": "prompt-text"}},
+                },
+                True,
+            ),
+            (
+                {
+                    "projection": {
+                        "stage": {"activity": "done"},
+                        "liveness": {"verdict": "live"},
+                        "attention": {"categories": []},
+                    },
+                    "observation": {"agentWait": None},
+                },
+                True,
+            ),
+        ]
+        for result, expected in cases:
+            with self.subTest(result=result):
+                self.assertIs(
+                    expected, WATCHER.worker_waiting({"ok": True, "result": result})
+                )
+
+    def test_reconcile_does_not_count_time_spent_waiting_for_human(self) -> None:
+        config = self.config()
+        config["worker_timeout_seconds"] = 1000
+        config["heartbeat_timeout_seconds"] = 900
+        ledger = self.ledger(attempts=2)
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+        self.dispatched(ledger, t0)
+        working = {"state": "ready", "liveness": "live", "activity": "working"}
+        asking = {**working, "waitingOnHuman": "question (via hook)"}
+        unknown = {"state": "ready", "liveness": "unverifiable"}
+
+        def at(seconds: int) -> dt.datetime:
+            return t0 + dt.timedelta(seconds=seconds)
+
+        # Three hours pass while it waits; a probe Orca cannot answer changes nothing.
+        for seconds, show in ((100, asking), (5000, unknown), (10900, asking)):
+            completed, verbs = self.reconcile_with(
+                ledger, config, show, "Which one?", at(seconds)
+            )
+            self.assertEqual([], completed)
+            self.assertNotIn("worker-stop", verbs)
+
+        # Answered at 10900: 100s were worked before, and both clocks start from here.
+        completed, _ = self.reconcile_with(
+            ledger, config, working, "Which one?", at(10900)
+        )
+        self.assertEqual([], completed)
+        completed, _ = self.reconcile_with(
+            ledger, config, working, "Which one?", at(11700)
+        )
+        self.assertEqual([], completed)
+        completed, verbs = self.reconcile_with(
+            ledger, config, working, "Which one?", at(11900)
+        )
+        self.assertIn("heartbeat stalled", completed[0]["summary"])
+        self.assertIn("worker-stop", verbs)
+
+    def test_reconcile_stops_crediting_human_wait_at_its_limit(self) -> None:
+        config = self.config()
+        ledger = self.ledger(attempts=2)
+        t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+        self.dispatched(ledger, t0)
+        idle = {"state": "ready", "liveness": "live", "activity": "idle"}
+        limit = WATCHER.MAX_HUMAN_WAIT_SECONDS
+        for seconds in (0, limit - 10, limit + 10):
+            completed, _ = self.reconcile_with(
+                ledger, config, idle, "Which one?", t0 + dt.timedelta(seconds=seconds)
+            )
+            self.assertEqual([], completed)
+        completed, _ = self.reconcile_with(
+            ledger, config, idle, "Which one?", t0 + dt.timedelta(seconds=limit + 1000)
+        )
+        self.assertIn("heartbeat stalled", completed[0]["summary"])
+
+    def test_reconcile_keeps_terminal_of_unfinished_result(self) -> None:
+        idle = {"state": "succeeded", "liveness": "live", "activity": "idle"}
+        for status in ("needs-human", "blocked", "failed"):
+            with self.subTest(status=status):
+                ledger = self.ledger(name=f"{status}.sqlite3")
+                t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+                fields = self.dispatched(ledger, t0)
+                receipt = "AUTOPILOT_RESULT: " + json.dumps(
+                    {
+                        "status": status,
+                        "summary": "asks a human",
+                        **{k: fields[k] for k in ("run_id", "worktree_path", "branch")},
+                    }
+                )
+                completed, verbs = self.reconcile_with(
+                    ledger, self.config(), idle, receipt
+                )
+                self.assertEqual(status, completed[0]["status"])
+                self.assertNotIn("worker-release", verbs)
+                # A kept terminal does not occupy a worker slot.
+                ledger.enqueue(self.issue("I_2", 2))
+                self.assertEqual(
+                    [2], [item["issue_number"] for item in ledger.claim_many(1)]
+                )
+
+    def test_reconcile_releases_successful_worker_only_when_idle(self) -> None:
+        done = {"state": "succeeded", "liveness": "live"}
+        cases = [
+            ({**done, "activity": "idle"}, True),
+            ({"state": "succeeded", "liveness": "exited"}, True),
+            ({**done, "activity": "working"}, False),
+            ({**done, "activity": "waiting"}, False),
+            ({"state": "succeeded", "liveness": "unverifiable"}, False),
+            (WATCHER.WatcherError("worker-show failed"), False),
+        ]
+        for index, (second_show, released) in enumerate(cases):
+            with self.subTest(second_show=second_show):
+                ledger = self.ledger(name=f"release-{index}.sqlite3")
+                t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+                self.dispatched(ledger, t0)
+                with mock.patch.object(
+                    WATCHER,
+                    "verified_receipt",
+                    return_value=("ready-for-review", "ok", {}),
+                ):
+                    completed, verbs = self.reconcile_with(
+                        ledger,
+                        self.config(),
+                        [{**done, "activity": "idle"}, second_show],
+                    )
+                self.assertEqual("ready-for-review", completed[0]["status"])
+                self.assertEqual(released, "worker-release" in verbs)
+
+    def test_missing_receipt_with_blocked_ledger_needs_human(self) -> None:
+        cases = [
+            ("BLOCKED", "succeeded", "needs-human"),
+            ("BLOCKED", "failed", "needs-human"),
+            ("IMPLEMENT", "succeeded", "failed"),
+            ("IMPLEMENT", "failed", "failed"),
+        ]
+        for index, (repair_state, worker, expected) in enumerate(cases):
+            with self.subTest(repair_state=repair_state, worker=worker):
+                ledger = self.ledger(name=f"blocked-{index}.sqlite3")
+                worktree = self.root / f"wt-blocked-{index}"
+                worktree.mkdir()
+                t0 = dt.datetime(2026, 8, 27, 1, 0, 0, tzinfo=dt.timezone.utc)
+                self.dispatched(ledger, t0, worktree_path=str(worktree))
+                state = {
+                    "state": repair_state,
+                    "events": [
+                        {
+                            "kind": "transition",
+                            "next_state": repair_state,
+                            "note": "which scope?",
+                        }
+                    ],
+                }
+                with mock.patch.object(WATCHER, "repair_run_state", return_value=state):
+                    completed, verbs = self.reconcile_with(
+                        ledger, self.config(), {"state": worker}, "no receipt here"
+                    )
+                self.assertEqual(expected, completed[0]["status"])
+                self.assertNotIn("worker-release", verbs)
+                if repair_state == "BLOCKED":
+                    self.assertIn("which scope?", completed[0]["summary"])
+
+    def test_cleanup_refuses_worktree_whose_terminal_is_working_again(self) -> None:
+        worktree = self.root / "wt-busy"
+        worktree.mkdir()
+        attempt = {
+            "worktree_path": str(worktree),
+            "branch": "owner/issue-1-attempt-1",
+            "run_id": str(uuid.uuid4()),
+            "orca_worktree_id": f"repo::{worktree}",
+            "orca_dispatch_id": "dispatch-1",
+        }
+        for activity, removed in (("working", False), ("idle", True)):
+            with self.subTest(activity=activity):
+                verbs: list[str] = []
+
+                def fake_orca(_cfg: Any, *args: str) -> dict[str, Any]:
+                    verbs.append(args[1])
+                    return {
+                        "result": {
+                            "state": "succeeded",
+                            "liveness": "live",
+                            "activity": activity,
+                            "terminal": "term_busy",
+                        }
+                    }
+
+                with mock.patch.object(WATCHER, "orca_call", side_effect=fake_orca):
+                    if removed:
+                        WATCHER.cleanup_attempt(self.repo, attempt, True, "/bin/orca")
+                    else:
+                        with self.assertRaisesRegex(WATCHER.WatcherError, "term_busy"):
+                            WATCHER.cleanup_attempt(
+                                self.repo, attempt, True, "/bin/orca"
+                            )
+                self.assertEqual(removed, "rm" in verbs)
 
     def test_prune_cleans_old_failed_worktrees_after_exporting_patch(self) -> None:
         ledger = self.ledger()
