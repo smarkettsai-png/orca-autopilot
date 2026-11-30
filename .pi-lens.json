@@ -1,0 +1,20 @@
+{
+  "rules": {
+    "orca-plugin-biome": {
+      "disable": [
+        "noControlCharactersInRegex",
+        "useTemplate",
+        "noNestedTernary",
+        "noUndeclaredVariables",
+        "noShadowRestrictedNames"
+      ]
+    },
+    "python-empty-except": {
+      "ignorePaths": [
+        "github-issue-autopilot/scripts/issue_watcher.py",
+        "github-issue-autopilot/scripts/autopilot_admin.py",
+        "github-issue-workflow-update/scripts/update_workflow.py"
+      ]
+    }
+  }
+}
